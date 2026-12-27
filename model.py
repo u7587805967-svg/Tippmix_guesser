@@ -184,7 +184,7 @@ def upsert_match_stat(
 def load_recent_matches(
     sport: str,
     options: list[str],
-    days_lookback: int = 30,
+    days_lookback: int = 90,
     limit: int = 10,
     db_path: Path = DB_PATH,
 ) -> list[dict]:
@@ -199,7 +199,7 @@ def load_recent_matches(
             ORDER BY match_date DESC, id DESC
             LIMIT ?
             """,
-            (sport, cutoff, limit * 3),
+            (sport, cutoff, limit * 5),
         ).fetchall()
 
     tokens = {
