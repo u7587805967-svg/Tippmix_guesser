@@ -10,7 +10,7 @@ if "elemzes" not in st.session_state:
 
 sport = st.selectbox(
     "Sportág",
-    ["Labdarúgás", "Kosárlabda", "Tenisz", "Jégkorong", "Kézilabda", "E-sport"],
+    ["Labdarúgás", "Kosárlabda"],
 )
 
 if st.button("Adatgyűjtés és esélyek számítása"):
