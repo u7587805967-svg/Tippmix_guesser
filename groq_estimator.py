@@ -341,7 +341,7 @@ Válaszolj pontosan ilyen JSON formátumban:
         else:
             a_delta = max(-2.5, min(2.5, -net_from_factors * 0.4))
 
-        summary = str(data.get("elemzes", "")).strip() or "Modellalapú becslés az előző 10 meccs formájával."
+        summary = str(data.get("elemzes", "")).strip() or "Modellalapú becslés az elérhető adatok alapján."
         return (
             round(base_home_metric + h_delta, 4),
             round(base_away_metric + a_delta, 4),
