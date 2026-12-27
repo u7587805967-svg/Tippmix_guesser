@@ -1,19 +1,14 @@
+import csv
+import io
 import json
 import os
-import sqlite3
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+import re
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import streamlit as st
 from groq import Groq
-from model import (
-    DB_PATH,
-    compute_sport_probabilities,
-    init_db,
-    load_recent_matches,
-    normalize_probabilities,
-)
+from model import compute_sport_probabilities, normalize_probabilities
 
 
 CONTEXT_KEYS = (
@@ -80,6 +75,137 @@ def get_sports_api_config(
     return resolved_url, resolved_key
 
 
+def get_live_feed_urls(feed_urls: list[str] | None = None) -> list[str]:
+    if feed_urls:
+        return [str(u).strip() for u in feed_urls if str(u).strip()]
+
+    raw_sources: list[str] = []
+    for env_key in ("SPORTS_FEED_URLS", "SPORTS_WEB_URLS", "SPORTS_DATA_URL"):
+        try:
+            sec_val = st.secrets.get(env_key, "")
+            if isinstance(sec_val, (list, tuple)):
+                raw_sources.extend(str(x).strip() for x in sec_val if str(x).strip())
+            elif str(sec_val).strip():
+                raw_sources.extend(part.strip() for part in str(sec_val).split(",") if part.strip())
+        except Exception:
+            pass
+        env_val = os.getenv(env_key, "").strip()
+        if env_val:
+            raw_sources.extend(part.strip() for part in env_val.split(",") if part.strip())
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for u in raw_sources:
+        if u not in seen:
+            seen.add(u)
+            ordered.append(u)
+    return ordered
+
+
+def _fetch_raw_url(url: str, eff_iso: str, api_key: str = "") -> str:
+    headers = {
+        "Accept": "application/json, text/csv, text/plain, text/html, */*",
+        "User-Agent": "Mozilla/5.0",
+        "X-As-Of-Timestamp": eff_iso,
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["X-API-Key"] = api_key
+
+    req = Request(url, headers=headers)
+    with urlopen(req, timeout=8) as resp:
+        raw_bytes = resp.read()
+        charset = resp.headers.get_content_charset() or "utf-8"
+        return raw_bytes.decode(charset, errors="replace")
+
+
+def _parse_payload_records(raw_text: str, source_label: str, eff_iso: str, max_results: int) -> list[dict]:
+    stripped = raw_text.lstrip()
+    if not stripped:
+        return []
+
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            payload = json.loads(stripped)
+            raw_items = (
+                payload.get("data")
+                if isinstance(payload, dict) and isinstance(payload.get("data"), list)
+                else (
+                    payload.get("results")
+                    if isinstance(payload, dict) and isinstance(payload.get("results"), list)
+                    else (payload if isinstance(payload, list) else [])
+                )
+            )
+            records: list[dict] = []
+            for item in raw_items[:max_results]:
+                if not isinstance(item, dict):
+                    continue
+                summary_text = (
+                    item.get("summary")
+                    or item.get("text")
+                    or item.get("description")
+                    or item.get("form")
+                    or f"{item.get('home_team', '')} vs {item.get('away_team', '')} ({item.get('date', '')})"
+                )
+                cleaned = str(summary_text).strip()
+                if cleaned:
+                    records.append({
+                        "source": str(item.get("source") or source_label),
+                        "timestamp": str(item.get("updated_at") or item.get("date") or eff_iso),
+                        "text": cleaned[:300],
+                    })
+            if records:
+                return records
+        except Exception:
+            pass
+
+    if "<html" in stripped.lower() or "<!doctype html" in stripped.lower() or "<body" in stripped.lower():
+        no_script = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", stripped, flags=re.S | re.I)
+        plain = re.sub(r"<[^>]+>", " ", no_script)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in plain.splitlines()]
+        meaningful = [ln for ln in lines if len(ln) >= 8]
+        return [
+            {
+                "source": source_label,
+                "timestamp": eff_iso,
+                "text": ln[:300],
+            }
+            for ln in meaningful[:max_results]
+        ]
+
+    if "," in stripped or ";" in stripped:
+        delimiter = ";" if stripped.splitlines()[0].count(";") > stripped.splitlines()[0].count(",") else ","
+        try:
+            reader = csv.DictReader(io.StringIO(stripped), delimiter=delimiter)
+            csv_records: list[dict] = []
+            for row in reader:
+                if not isinstance(row, dict):
+                    continue
+                vals = [f"{k}: {str(v).strip()}" for k, v in row.items() if k and str(v or "").strip()]
+                if vals:
+                    csv_records.append({
+                        "source": source_label,
+                        "timestamp": str(row.get("date") or row.get("updated_at") or eff_iso),
+                        "text": " | ".join(vals)[:300],
+                    })
+                if len(csv_records) >= max_results:
+                    break
+            if csv_records:
+                return csv_records
+        except Exception:
+            pass
+
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in stripped.splitlines() if ln.strip()]
+    return [
+        {
+            "source": source_label,
+            "timestamp": eff_iso,
+            "text": ln[:300],
+        }
+        for ln in lines[:max_results]
+    ]
+
+
 def search_structured_web(
     query: str,
     sport: str = "",
@@ -88,138 +214,42 @@ def search_structured_web(
     max_results: int = 10,
     api_url: str | None = None,
     api_key: str | None = None,
+    feed_urls: list[str] | None = None,
 ) -> list[dict]:
     base_url, resolved_key = get_sports_api_config(api_url=api_url, api_key=api_key)
-    if not base_url:
-        return []
+    extra_urls = get_live_feed_urls(feed_urls=feed_urls)
 
     time_ctx = get_current_time_context()
     eff_date = as_of_date or time_ctx["date_local"]
     eff_iso = as_of_iso or time_ctx["iso_local"]
 
-    params = {
-        "q": f"{query} last 10 matches form results {eff_date}".strip(),
-        "sport": sport,
-        "date": eff_date,
-        "as_of": eff_iso,
-        "limit": max_results,
-    }
-    separator = "&" if "?" in base_url else "?"
-    full_url = f"{base_url}{separator}{urlencode(params)}"
+    target_urls: list[tuple[str, str]] = []
+    if base_url:
+        params = {
+            "q": f"{query} last 10 matches form results {eff_date}".strip(),
+            "sport": sport,
+            "date": eff_date,
+            "as_of": eff_iso,
+            "limit": max_results,
+        }
+        separator = "&" if "?" in base_url else "?"
+        target_urls.append((f"{base_url}{separator}{urlencode(params)}", "sports_api"))
 
-    headers = {
-        "Accept": "application/json",
-        "X-As-Of-Timestamp": eff_iso,
-    }
-    if resolved_key:
-        headers["Authorization"] = f"Bearer {resolved_key}"
-        headers["X-API-Key"] = resolved_key
-
-    req = Request(full_url, headers=headers)
-    try:
-        with urlopen(req, timeout=8) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return []
-
-    raw_items = (
-        payload.get("data")
-        if isinstance(payload, dict) and isinstance(payload.get("data"), list)
-        else (
-            payload.get("results")
-            if isinstance(payload, dict) and isinstance(payload.get("results"), list)
-            else (payload if isinstance(payload, list) else [])
-        )
-    )
+    for idx, u in enumerate(extra_urls, start=1):
+        target_urls.append((u, f"web_feed_{idx}"))
 
     records: list[dict] = []
-    for item in raw_items[:max_results]:
-        if not isinstance(item, dict):
+    for full_url, src_name in target_urls:
+        try:
+            raw_text = _fetch_raw_url(full_url, eff_iso=eff_iso, api_key=resolved_key)
+            parsed = _parse_payload_records(raw_text, source_label=src_name, eff_iso=eff_iso, max_results=max_results)
+            records.extend(parsed)
+        except Exception:
             continue
-        summary_text = (
-            item.get("summary")
-            or item.get("text")
-            or item.get("description")
-            or item.get("form")
-            or f"{item.get('home_team', '')} vs {item.get('away_team', '')} ({item.get('date', '')})"
-        )
-        cleaned = str(summary_text).strip()
-        if cleaned:
-            records.append({
-                "source": str(item.get("source") or "sports_api"),
-                "timestamp": str(item.get("updated_at") or item.get("date") or eff_iso),
-                "text": cleaned[:300],
-            })
-    return records
+        if len(records) >= max_results:
+            break
 
-
-def load_recent_notes(
-    sport: str,
-    active_options: list[str],
-    days_lookback: int = 30,
-    db_path: Path = DB_PATH,
-) -> str:
-    init_db(db_path)
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days_lookback)).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT recorded_at, topic, content FROM notes
-            WHERE sport = ? AND recorded_at >= ?
-            ORDER BY recorded_at DESC, id DESC
-            LIMIT 30
-            """,
-            (sport, cutoff),
-        ).fetchall()
-
-    if not rows:
-        return "Nincs friss mentett jegyzet."
-
-    tokens = {w.lower() for o in active_options for w in o.split() if len(w) > 2}
-    matched = [
-        f"[{rec_at[:16]} | {topic}] {content[:240]}"
-        for rec_at, topic, content in rows
-        if not tokens or any(t in content.lower() or t in topic.lower() for t in tokens)
-    ]
-    selected = matched[:10] or [f"[{rec_at[:16]} | {topic}] {content[:240]}" for rec_at, topic, content in rows[:10]]
-    return "\n".join(selected)
-
-
-def build_last_10_form_summary(recent_matches: list[dict], active_texts: list[str]) -> str:
-    last_10 = recent_matches[:10]
-    if not last_10:
-        return "Nincs elérhető utolsó 10 meccses eredmény a helyi adatbázisban."
-
-    tokens = [w.lower() for o in active_texts for w in o.replace("-", " ").split() if len(w) > 2]
-    lines: list[str] = []
-    for idx, m in enumerate(last_10, start=1):
-        home = str(m.get("home_team", ""))
-        away = str(m.get("away_team", ""))
-        h_val = m.get("home_metric", "")
-        a_val = m.get("away_metric", "")
-        form_txt = str(m.get("form_summary", "")).strip()
-        inj_txt = str(m.get("injuries", "")).strip()
-        dt_txt = str(m.get("match_date", ""))
-        lines.append(
-            f"{idx}. [{dt_txt}] {home} vs {away} | mutatók: {h_val}-{a_val} | forma/eredmény: {form_txt or 'n/a'} | hiányzók: {inj_txt or 'n/a'}"
-        )
-
-    matched_form = [
-        str(m.get("form_summary", "")).strip()
-        for m in last_10
-        if str(m.get("form_summary", "")).strip()
-        and (
-            not tokens
-            or any(
-                t in f"{m.get('home_team', '')} {m.get('away_team', '')} {m.get('form_summary', '')}".lower()
-                for t in tokens
-            )
-        )
-    ]
-    header = (
-        f"Utolsó {len(last_10)} rögzített meccs alapján (érintett formajegyek: {', '.join(matched_form[:10]) if matched_form else 'lásd alább'}):"
-    )
-    return header + "\n" + "\n".join(lines)
+    return records[:max_results]
 
 
 def normalize_match_context(match_context: dict[str, str] | None) -> dict[str, str]:
@@ -232,8 +262,6 @@ def extract_hybrid_adjustments(
     active_texts: list[str],
     base_home_metric: float,
     base_away_metric: float,
-    recent_matches: list[dict],
-    notes_text: str,
     web_records: list[dict],
     time_ctx: dict[str, str],
     match_context: dict[str, str] | None = None,
@@ -241,7 +269,6 @@ def extract_hybrid_adjustments(
     model_name: str = "qwen/qwen3.8-27b",
 ) -> tuple[float, float, str, dict[str, float]]:
     ctx = normalize_match_context(match_context)
-    last_10_block = build_last_10_form_summary(recent_matches, active_texts)
     web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
 
     prompt = f"""
@@ -250,24 +277,18 @@ Sportág: {sport}
 Opciók: {", ".join(active_texts)}
 Alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
 
-Legújabb sporteredmények és előző 10 meccs formája:
-{last_10_block}
-
 Kötelezően értékelendő meccs előtti és környezeti tényezők:
-1. Forma és pszichés állapot (különösen az előző 10 meccs eredményei, győzelmi/vereségi/döntetlen széria, gól-/pontteljesítmény, önbizalom, nyomás, kiesés/bajnoki cím/rangadó/tét nélküli meccs): {ctx["forma_es_psziches_allapot"] or "Az előző 10 meccs eredményei, rekordok, jegyzetek és külső források alapján értékeld."}
-2. Naptár, utazás és pihenőidő (meccsek közötti napok, kupaterhelés, utazás, időeltolódás): {ctx["naptar_utazas_pihenoido"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
-3. Edzői taktika és rotáció (felállás, letámadás intenzitása, kontra/labdabirtoklás, alapemberek pihentetése): {ctx["edzoi_taktika_rotacio"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
-4. Öltözői és klubon belüli háttér (edzőváltás, csapategység/feszültség, átigazolási pletykák, fizetési gondok, szurkolói bojkott): {ctx["oltozoi_es_klub_hatter"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
-5. Helyszín, pálya és környezet (hazai pálya/szurkolók, borítás/gyep állapota, magaslati levegő, időjárás): {ctx["helyszin_palya_kornyezet"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
-6. Játékvezetői stílus (bírói stáb szigorúsága, lapok gyakorisága, engedékeny testi kontaktus): {ctx["jatekvezetoi_stilus"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
+1. Forma és pszichés állapot (különösen az előző 10 meccs eredményei, győzelmi/vereségi/döntetlen széria, gól-/pontteljesítmény, önbizalom, nyomás, kiesés/bajnoki cím/rangadó/tét nélküli meccs): {ctx["forma_es_psziches_allapot"] or "Az internetes forrásokból beolvasott legújabb eredmények és az előző 10 meccs formája alapján értékeld."}
+2. Naptár, utazás és pihenőidő (meccsek közötti napok, kupaterhelés, utazás, időeltolódás): {ctx["naptar_utazas_pihenoido"] or "Az internetes források alapján értékeld."}
+3. Edzői taktika és rotáció (felállás, letámadás intenzitása, kontra/labdabirtoklás, alapemberek pihentetése): {ctx["edzoi_taktika_rotacio"] or "Az internetes források alapján értékeld."}
+4. Öltözői és klubon belüli háttér (edzőváltás, csapategység/feszültség, átigazolási pletykák, fizetési gondok, szurkolói bojkott): {ctx["oltozoi_es_klub_hatter"] or "Az internetes források alapján értékeld."}
+5. Helyszín, pálya és környezet (hazai pálya/szurkolók, borítás/gyep állapota, magaslati levegő, időjárás): {ctx["helyszin_palya_kornyezet"] or "Az internetes források alapján értékeld."}
+6. Játékvezetői stílus (bírói stáb szigorúsága, lapok gyakorisága, engedékeny testi kontaktus): {ctx["jatekvezetoi_stilus"] or "Az internetes források alapján értékeld."}
 
-Friss jegyzetek:
-{notes_text}
-
-Külső eredmény- és formafiók (legújabb meccsek / előző 10 meccs):
+Internetről beolvasott élő források (legújabb sporteredmények / előző 10 meccs / weblapadatok):
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Használd az előző 10 meccs formáját és a legújabb sporteredményeket a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket, és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is. Ne találj ki valószínűségeket.
+Feladat: Használd az internetről beolvasott legújabb sporteredményeket és az előző 10 meccs formáját a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket, és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is. Ne találj ki valószínűségeket.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "tenyezo_hatasok": {{
@@ -293,7 +314,7 @@ Válaszolj pontosan ilyen JSON formátumban:
             messages=[
                 {
                     "role": "system",
-                    "content": "Strukturált sportelemző paraméter-kinyerő vagy, aki a legújabb sporteredményeket és különösen az előző 10 meccs formáját, valamint mind a hat tényezőt figyelembe veszi. Csak JSON-t adj vissza.",
+                    "content": "Strukturált sportelemző paraméter-kinyerő vagy, aki az internetről beolvasott legújabb sporteredményeket és különösen az előző 10 meccs formáját, valamint mind a hat tényezőt figyelembe veszi. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -346,6 +367,7 @@ def estimate_options_with_ai(
     match_context: dict[str, str] | None = None,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
+    feed_urls: list[str] | None = None,
 ) -> tuple[list[float | None], str, dict[str, object]]:
     time_ctx = get_current_time_context()
     norm_ctx = normalize_match_context(match_context)
@@ -362,14 +384,13 @@ def estimate_options_with_ai(
         }
 
     active_texts = [text for _, text in active_items]
-    recent_matches = load_recent_matches(sport, active_texts, days_lookback=90, limit=10)
-    notes_text = load_recent_notes(sport, active_texts, days_lookback=30)
     web_records = search_structured_web(
         query=" ".join(active_texts).strip(),
         sport=sport,
         as_of_date=time_ctx["date_local"],
         as_of_iso=time_ctx["iso_local"],
         max_results=10,
+        feed_urls=feed_urls,
     )
 
     adj_home, adj_away, summary, factor_impacts = extract_hybrid_adjustments(
@@ -377,8 +398,6 @@ def estimate_options_with_ai(
         active_texts=active_texts,
         base_home_metric=home_metric,
         base_away_metric=away_metric,
-        recent_matches=recent_matches,
-        notes_text=notes_text,
         web_records=web_records,
         time_ctx=time_ctx,
         match_context=norm_ctx,
@@ -403,5 +422,5 @@ def estimate_options_with_ai(
         "checked_at": time_ctx["iso_local"],
         "match_context": norm_ctx,
         "tenyezo_hatasok": factor_impacts,
-        "last_10_matches_count": len(recent_matches[:10]),
+        "live_records_count": len(web_records),
     }
