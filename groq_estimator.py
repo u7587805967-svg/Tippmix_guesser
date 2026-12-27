@@ -1,7 +1,7 @@
 import json
 import os
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -14,6 +14,19 @@ from model import (
     load_recent_matches,
     normalize_probabilities,
 )
+
+
+def get_current_time_context() -> dict[str, str]:
+    now_local = datetime.now().astimezone()
+    now_utc = datetime.now(timezone.utc)
+    return {
+        "iso_local": now_local.isoformat(timespec="seconds"),
+        "date_local": now_local.strftime("%Y-%m-%d"),
+        "time_local": now_local.strftime("%H:%M:%S %Z"),
+        "year_local": str(now_local.year),
+        "iso_utc": now_utc.isoformat(timespec="seconds"),
+        "date_utc": now_utc.strftime("%Y-%m-%d"),
+    }
 
 
 def get_groq_client(api_key: str | None = None) -> Groq:
@@ -60,6 +73,8 @@ def get_sports_api_config(
 def search_structured_web(
     query: str,
     sport: str = "",
+    as_of_date: str = "",
+    as_of_iso: str = "",
     max_results: int = 5,
     api_url: str | None = None,
     api_key: str | None = None,
@@ -68,11 +83,24 @@ def search_structured_web(
     if not base_url:
         return []
 
-    params = {"q": query, "sport": sport, "limit": max_results}
+    time_ctx = get_current_time_context()
+    eff_date = as_of_date or time_ctx["date_local"]
+    eff_iso = as_of_iso or time_ctx["iso_local"]
+
+    params = {
+        "q": f"{query} {eff_date}".strip(),
+        "sport": sport,
+        "date": eff_date,
+        "as_of": eff_iso,
+        "limit": max_results,
+    }
     separator = "&" if "?" in base_url else "?"
     full_url = f"{base_url}{separator}{urlencode(params)}"
 
-    headers = {"Accept": "application/json"}
+    headers = {
+        "Accept": "application/json",
+        "X-As-Of-Timestamp": eff_iso,
+    }
     if resolved_key:
         headers["Authorization"] = f"Bearer {resolved_key}"
         headers["X-API-Key"] = resolved_key
@@ -108,6 +136,7 @@ def search_structured_web(
         if cleaned:
             records.append({
                 "source": str(item.get("source") or "sports_api"),
+                "timestamp": str(item.get("updated_at") or item.get("date") or eff_iso),
                 "text": cleaned[:300],
             })
     return records
@@ -120,7 +149,7 @@ def load_recent_notes(
     db_path: Path = DB_PATH,
 ) -> str:
     init_db(db_path)
-    cutoff = (datetime.utcnow() - timedelta(days=days_lookback)).strftime("%Y-%m-%d %H:%M:%S")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days_lookback)).strftime("%Y-%m-%d %H:%M:%S")
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             """
@@ -137,11 +166,11 @@ def load_recent_notes(
 
     tokens = {w.lower() for o in active_options for w in o.split() if len(w) > 2}
     matched = [
-        f"[{rec_at[:10]} | {topic}] {content[:180]}"
+        f"[{rec_at[:16]} | {topic}] {content[:180]}"
         for rec_at, topic, content in rows
         if not tokens or any(t in content.lower() or t in topic.lower() for t in tokens)
     ]
-    selected = matched[:5] or [f"[{rec_at[:10]} | {topic}] {content[:180]}" for rec_at, topic, content in rows[:3]]
+    selected = matched[:5] or [f"[{rec_at[:16]} | {topic}] {content[:180]}" for rec_at, topic, content in rows[:3]]
     return "\n".join(selected)
 
 
@@ -153,6 +182,7 @@ def extract_hybrid_adjustments(
     recent_matches: list[dict],
     notes_text: str,
     web_records: list[dict],
+    time_ctx: dict[str, str],
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
 ) -> tuple[float, float, str]:
@@ -160,9 +190,10 @@ def extract_hybrid_adjustments(
         f"{m['match_date']} | {m['league']} | {m['home_team']} ({m['home_metric']}) vs {m['away_team']} ({m['away_metric']}) | hiányzók: {m['injuries']} | forma: {m['form_summary']}"
         for m in recent_matches
     ]
-    web_lines = [f"[{r['source']}] {r['text']}" for r in web_records]
+    web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records]
 
     prompt = f"""
+Aktuális pontos idő: {time_ctx["iso_local"]} (Dátum: {time_ctx["date_local"]}, Idő: {time_ctx["time_local"]})
 Sportág: {sport}
 Opciók: {", ".join(active_texts)}
 Alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
@@ -176,7 +207,7 @@ Friss jegyzetek:
 Külső források:
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Számolj reális módosítókat a hírek, hiányzók és forma alapján a hazai és vendég mutatóra, valamint adj rövid összefoglalót. Ne találj ki valószínűségeket.
+Feladat: Számolj reális módosítókat az aktuális időponthoz viszonyított hírek, hiányzók és forma alapján a hazai és vendég mutatóra, valamint adj rövid összefoglalót. Ne találj ki valószínűségeket.
 Válaszolj pontosan ilyen JSON formátumban:
 {{"home_delta": 0.0, "away_delta": 0.0, "elemzes": "rövid indoklás"}}
 """
@@ -212,12 +243,17 @@ def estimate_options_with_ai(
     mutually_exclusive: bool = True,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
-) -> tuple[list[float | None], str, dict[str, float]]:
+) -> tuple[list[float | None], str, dict[str, object]]:
+    time_ctx = get_current_time_context()
     active_items = [(idx, opt.strip()) for idx, opt in enumerate(options[:6]) if opt.strip()]
     result: list[float | None] = [None] * 6
 
     if not active_items:
-        return result, "Nem adtál meg kitöltött opciót.", {"adj_home": home_metric, "adj_away": away_metric}
+        return result, "Nem adtál meg kitöltött opciót.", {
+            "adj_home": home_metric,
+            "adj_away": away_metric,
+            "checked_at": time_ctx["iso_local"],
+        }
 
     active_texts = [text for _, text in active_items]
     recent_matches = load_recent_matches(sport, active_texts)
@@ -225,6 +261,8 @@ def estimate_options_with_ai(
     web_records = search_structured_web(
         query=" ".join(active_texts).strip(),
         sport=sport,
+        as_of_date=time_ctx["date_local"],
+        as_of_iso=time_ctx["iso_local"],
     )
 
     adj_home, adj_away, summary = extract_hybrid_adjustments(
@@ -235,6 +273,7 @@ def estimate_options_with_ai(
         recent_matches=recent_matches,
         notes_text=notes_text,
         web_records=web_records,
+        time_ctx=time_ctx,
         api_key=api_key,
         model_name=model_name,
     )
@@ -250,4 +289,8 @@ def estimate_options_with_ai(
     for pos, (orig_idx, _) in enumerate(active_items):
         result[orig_idx] = round(final_probs[pos] * 100.0, 1)
 
-    return result, summary, {"adj_home": adj_home, "adj_away": adj_away}
+    return result, summary, {
+        "adj_home": adj_home,
+        "adj_away": adj_away,
+        "checked_at": time_ctx["iso_local"],
+    }
