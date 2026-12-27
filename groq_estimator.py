@@ -257,6 +257,54 @@ def normalize_match_context(match_context: dict[str, str] | None) -> dict[str, s
     return {key: str(src.get(key, "") or "").strip() for key in CONTEXT_KEYS}
 
 
+def _option_occurrence_probs(
+    sport: str,
+    active_texts: list[str],
+    adj_home: float,
+    adj_away: float,
+    mutually_exclusive: bool,
+) -> list[float]:
+    if mutually_exclusive:
+        raw_probs = compute_sport_probabilities(
+            sport=sport,
+            home_strength=adj_home,
+            away_strength=adj_away,
+            num_options=len(active_texts),
+        )
+        return normalize_probabilities(raw_probs, mutually_exclusive=True)
+
+    if sport == "Labdarúgás":
+        base_1x2 = compute_sport_probabilities(
+            sport="Labdarúgás",
+            home_strength=adj_home,
+            away_strength=adj_away,
+            num_options=3,
+        )
+        p_h, p_d, p_v = base_1x2[0], base_1x2[1], base_1x2[2]
+    else:
+        base_2w = compute_sport_probabilities(
+            sport="Kosárlabda",
+            home_strength=adj_home,
+            away_strength=adj_away,
+            num_options=2,
+        )
+        p_h, p_d, p_v = base_2w[0], 0.0, base_2w[1]
+
+    out: list[float] = []
+    for idx, txt in enumerate(active_texts):
+        low = txt.lower()
+        if any(k in low for k in ("döntetlen", "x", "draw")):
+            p = p_d if sport == "Labdarúgás" else 0.15
+        elif any(k in low for k in ("hazai", "1", "home", "nyer")):
+            p = p_h
+        elif any(k in low for k in ("vendég", "2", "away")):
+            p = p_v
+        else:
+            p = p_h if idx == 0 else (p_v if idx == 1 else max(0.05, min(0.95, 0.5 + (adj_home - adj_away) * 0.1)))
+        out.append(max(0.0, min(1.0, float(p))))
+    return normalize_probabilities(out, mutually_exclusive=False)
+
+
 def extract_hybrid_adjustments(
     sport: str,
     active_texts: list[str],
@@ -363,7 +411,7 @@ def estimate_options_with_ai(
     options: list[str],
     home_metric: float,
     away_metric: float,
-    mutually_exclusive: bool = True,
+    mutually_exclusive: bool = False,
     match_context: dict[str, str] | None = None,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
@@ -405,13 +453,13 @@ def estimate_options_with_ai(
         model_name=model_name,
     )
 
-    raw_probs = compute_sport_probabilities(
+    final_probs = _option_occurrence_probs(
         sport=sport,
-        home_strength=adj_home,
-        away_strength=adj_away,
-        num_options=len(active_texts),
+        active_texts=active_texts,
+        adj_home=adj_home,
+        adj_away=adj_away,
+        mutually_exclusive=mutually_exclusive,
     )
-    final_probs = normalize_probabilities(raw_probs, mutually_exclusive=mutually_exclusive)
 
     for pos, (orig_idx, _) in enumerate(active_items):
         result[orig_idx] = round(final_probs[pos] * 100.0, 1)
