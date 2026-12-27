@@ -16,6 +16,16 @@ from model import (
 )
 
 
+CONTEXT_KEYS = (
+    "forma_es_psziches_allapot",
+    "naptar_utazas_pihenoido",
+    "edzoi_taktika_rotacio",
+    "oltozoi_es_klub_hatter",
+    "helyszin_palya_kornyezet",
+    "jatekvezetoi_stilus",
+)
+
+
 def get_current_time_context() -> dict[str, str]:
     now_local = datetime.now().astimezone()
     now_utc = datetime.now(timezone.utc)
@@ -156,7 +166,7 @@ def load_recent_notes(
             SELECT recorded_at, topic, content FROM notes
             WHERE sport = ? AND recorded_at >= ?
             ORDER BY recorded_at DESC, id DESC
-            LIMIT 15
+            LIMIT 25
             """,
             (sport, cutoff),
         ).fetchall()
@@ -166,12 +176,17 @@ def load_recent_notes(
 
     tokens = {w.lower() for o in active_options for w in o.split() if len(w) > 2}
     matched = [
-        f"[{rec_at[:16]} | {topic}] {content[:180]}"
+        f"[{rec_at[:16]} | {topic}] {content[:220]}"
         for rec_at, topic, content in rows
         if not tokens or any(t in content.lower() or t in topic.lower() for t in tokens)
     ]
-    selected = matched[:5] or [f"[{rec_at[:16]} | {topic}] {content[:180]}" for rec_at, topic, content in rows[:3]]
+    selected = matched[:8] or [f"[{rec_at[:16]} | {topic}] {content[:220]}" for rec_at, topic, content in rows[:5]]
     return "\n".join(selected)
+
+
+def normalize_match_context(match_context: dict[str, str] | None) -> dict[str, str]:
+    src = match_context or {}
+    return {key: str(src.get(key, "") or "").strip() for key in CONTEXT_KEYS}
 
 
 def extract_hybrid_adjustments(
@@ -183,9 +198,11 @@ def extract_hybrid_adjustments(
     notes_text: str,
     web_records: list[dict],
     time_ctx: dict[str, str],
+    match_context: dict[str, str] | None = None,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
-) -> tuple[float, float, str]:
+) -> tuple[float, float, str, dict[str, float]]:
+    ctx = normalize_match_context(match_context)
     match_lines = [
         f"{m['match_date']} | {m['league']} | {m['home_team']} ({m['home_metric']}) vs {m['away_team']} ({m['away_metric']}) | hiányzók: {m['injuries']} | forma: {m['form_summary']}"
         for m in recent_matches
@@ -198,6 +215,14 @@ Sportág: {sport}
 Opciók: {", ".join(active_texts)}
 Alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
 
+Kötelezően értékelendő meccs előtti és környezeti tényezők:
+1. Forma és pszichés állapot (győzelmi/vereségi széria, önbizalom, nyomás, kiesés/bajnoki cím/rangadó/tét nélküli meccs): {ctx["forma_es_psziches_allapot"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
+2. Naptár, utazás és pihenőidő (meccsek közötti napok, kupaterhelés, utazás, időeltolódás): {ctx["naptar_utazas_pihenoido"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
+3. Edzői taktika és rotáció (felállás, letámadás intenzitása, kontra/labdabirtoklás, alapemberek pihentetése): {ctx["edzoi_taktika_rotacio"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
+4. Öltözői és klubon belüli háttér (edzőváltás, csapategység/feszültség, átigazolási pletykák, fizetési gondok, szurkolói bojkott): {ctx["oltozoi_es_klub_hatter"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
+5. Helyszín, pálya és környezet (hazai pálya/szurkolók, borítás/gyep állapota, magaslati levegő, időjárás): {ctx["helyszin_palya_kornyezet"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
+6. Játékvezetői stílus (bírói stáb szigorúsága, lapok gyakorisága, engedékeny testi kontaktus): {ctx["jatekvezetoi_stilus"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
+
 Friss strukturált meccsrekordok:
 {chr(10).join(match_lines) if match_lines else "Nincs rekord."}
 
@@ -207,32 +232,74 @@ Friss jegyzetek:
 Külső források:
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Számolj reális módosítókat az aktuális időponthoz viszonyított hírek, hiányzók és forma alapján a hazai és vendég mutatóra, valamint adj rövid összefoglalót. Ne találj ki valószínűségeket.
+Feladat: Értékeld mind a 6 tényezőt a hazai és vendég mutatóra gyakorolt hatásuk alapján, határozd meg a home_delta és away_delta értékeket, és adj rövid összefoglalót. Ne találj ki valószínűségeket.
 Válaszolj pontosan ilyen JSON formátumban:
-{{"home_delta": 0.0, "away_delta": 0.0, "elemzes": "rövid indoklás"}}
+{{
+  "tenyezo_hatasok": {{
+    "forma_es_psziches_allapot": 0.0,
+    "naptar_utazas_pihenoido": 0.0,
+    "edzoi_taktika_rotacio": 0.0,
+    "oltozoi_es_klub_hatter": 0.0,
+    "helyszin_palya_kornyezet": 0.0,
+    "jatekvezetoi_stilus": 0.0
+  }},
+  "home_delta": 0.0,
+  "away_delta": 0.0,
+  "elemzes": "rövid indoklás"
+}}
 """
     try:
         client = get_groq_client(api_key=api_key)
         resp = client.chat.completions.create(
             model=model_name,
             temperature=0.1,
-            max_tokens=300,
+            max_tokens=550,
             response_format={"type": "json_object"},
             messages=[
                 {
                     "role": "system",
-                    "content": "Strukturált sportelemző paraméter-kinyerő vagy. Csak JSON-t adj vissza.",
+                    "content": "Strukturált sportelemző paraméter-kinyerő vagy, aki mind a hat tényezőt (forma és pszichés állapot, naptár/utazás/pihenőidő, edzői taktika és rotáció, öltözői és klubon belüli háttér, helyszín/pálya/környezet, játékvezetői stílus) figyelembe veszi. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
         )
         data = json.loads(resp.choices[0].message.content or "{}")
-        h_delta = max(-2.5, min(2.5, float(data.get("home_delta", 0.0) or 0.0)))
-        a_delta = max(-2.5, min(2.5, float(data.get("away_delta", 0.0) or 0.0)))
+        raw_factors = data.get("tenyezo_hatasok") if isinstance(data.get("tenyezo_hatasok"), dict) else {}
+        factor_impacts: dict[str, float] = {}
+        for key in CONTEXT_KEYS:
+            val = raw_factors.get(key, 0.0)
+            try:
+                fval = max(-1.5, min(1.5, float(val or 0.0)))
+            except Exception:
+                fval = 0.0
+            factor_impacts[key] = round(fval, 4)
+
+        net_from_factors = sum(factor_impacts.values())
+        if "home_delta" in data and data.get("home_delta") is not None:
+            h_delta = max(-2.5, min(2.5, float(data.get("home_delta") or 0.0)))
+        else:
+            h_delta = max(-2.5, min(2.5, net_from_factors * 0.6))
+
+        if "away_delta" in data and data.get("away_delta") is not None:
+            a_delta = max(-2.5, min(2.5, float(data.get("away_delta") or 0.0)))
+        else:
+            a_delta = max(-2.5, min(2.5, -net_from_factors * 0.4))
+
         summary = str(data.get("elemzes", "")).strip() or "Modellalapú becslés friss paraméterekkel."
-        return round(base_home_metric + h_delta, 4), round(base_away_metric + a_delta, 4), summary
+        return (
+            round(base_home_metric + h_delta, 4),
+            round(base_away_metric + a_delta, 4),
+            summary,
+            factor_impacts,
+        )
     except Exception as e:
-        return base_home_metric, base_away_metric, f"Alapmodell aktív (LLM-módosító kihagyva: {type(e).__name__})."
+        empty_impacts = {key: 0.0 for key in CONTEXT_KEYS}
+        return (
+            base_home_metric,
+            base_away_metric,
+            f"Alapmodell aktív (LLM-módosító kihagyva: {type(e).__name__}).",
+            empty_impacts,
+        )
 
 
 def estimate_options_with_ai(
@@ -241,10 +308,12 @@ def estimate_options_with_ai(
     home_metric: float,
     away_metric: float,
     mutually_exclusive: bool = True,
+    match_context: dict[str, str] | None = None,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
 ) -> tuple[list[float | None], str, dict[str, object]]:
     time_ctx = get_current_time_context()
+    norm_ctx = normalize_match_context(match_context)
     active_items = [(idx, opt.strip()) for idx, opt in enumerate(options[:6]) if opt.strip()]
     result: list[float | None] = [None] * 6
 
@@ -253,6 +322,8 @@ def estimate_options_with_ai(
             "adj_home": home_metric,
             "adj_away": away_metric,
             "checked_at": time_ctx["iso_local"],
+            "match_context": norm_ctx,
+            "tenyezo_hatasok": {key: 0.0 for key in CONTEXT_KEYS},
         }
 
     active_texts = [text for _, text in active_items]
@@ -265,7 +336,7 @@ def estimate_options_with_ai(
         as_of_iso=time_ctx["iso_local"],
     )
 
-    adj_home, adj_away, summary = extract_hybrid_adjustments(
+    adj_home, adj_away, summary, factor_impacts = extract_hybrid_adjustments(
         sport=sport,
         active_texts=active_texts,
         base_home_metric=home_metric,
@@ -274,6 +345,7 @@ def estimate_options_with_ai(
         notes_text=notes_text,
         web_records=web_records,
         time_ctx=time_ctx,
+        match_context=norm_ctx,
         api_key=api_key,
         model_name=model_name,
     )
@@ -293,4 +365,6 @@ def estimate_options_with_ai(
         "adj_home": adj_home,
         "adj_away": adj_away,
         "checked_at": time_ctx["iso_local"],
+        "match_context": norm_ctx,
+        "tenyezo_hatasok": factor_impacts,
     }
