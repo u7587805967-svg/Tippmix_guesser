@@ -85,7 +85,7 @@ def search_structured_web(
     sport: str = "",
     as_of_date: str = "",
     as_of_iso: str = "",
-    max_results: int = 5,
+    max_results: int = 10,
     api_url: str | None = None,
     api_key: str | None = None,
 ) -> list[dict]:
@@ -98,7 +98,7 @@ def search_structured_web(
     eff_iso = as_of_iso or time_ctx["iso_local"]
 
     params = {
-        "q": f"{query} {eff_date}".strip(),
+        "q": f"{query} last 10 matches form results {eff_date}".strip(),
         "sport": sport,
         "date": eff_date,
         "as_of": eff_iso,
@@ -140,6 +140,7 @@ def search_structured_web(
             item.get("summary")
             or item.get("text")
             or item.get("description")
+            or item.get("form")
             or f"{item.get('home_team', '')} vs {item.get('away_team', '')} ({item.get('date', '')})"
         )
         cleaned = str(summary_text).strip()
@@ -155,7 +156,7 @@ def search_structured_web(
 def load_recent_notes(
     sport: str,
     active_options: list[str],
-    days_lookback: int = 14,
+    days_lookback: int = 30,
     db_path: Path = DB_PATH,
 ) -> str:
     init_db(db_path)
@@ -166,7 +167,7 @@ def load_recent_notes(
             SELECT recorded_at, topic, content FROM notes
             WHERE sport = ? AND recorded_at >= ?
             ORDER BY recorded_at DESC, id DESC
-            LIMIT 25
+            LIMIT 30
             """,
             (sport, cutoff),
         ).fetchall()
@@ -176,12 +177,49 @@ def load_recent_notes(
 
     tokens = {w.lower() for o in active_options for w in o.split() if len(w) > 2}
     matched = [
-        f"[{rec_at[:16]} | {topic}] {content[:220]}"
+        f"[{rec_at[:16]} | {topic}] {content[:240]}"
         for rec_at, topic, content in rows
         if not tokens or any(t in content.lower() or t in topic.lower() for t in tokens)
     ]
-    selected = matched[:8] or [f"[{rec_at[:16]} | {topic}] {content[:220]}" for rec_at, topic, content in rows[:5]]
+    selected = matched[:10] or [f"[{rec_at[:16]} | {topic}] {content[:240]}" for rec_at, topic, content in rows[:10]]
     return "\n".join(selected)
+
+
+def build_last_10_form_summary(recent_matches: list[dict], active_texts: list[str]) -> str:
+    last_10 = recent_matches[:10]
+    if not last_10:
+        return "Nincs elérhető utolsó 10 meccses eredmény a helyi adatbázisban."
+
+    tokens = [w.lower() for o in active_texts for w in o.replace("-", " ").split() if len(w) > 2]
+    lines: list[str] = []
+    for idx, m in enumerate(last_10, start=1):
+        home = str(m.get("home_team", ""))
+        away = str(m.get("away_team", ""))
+        h_val = m.get("home_metric", "")
+        a_val = m.get("away_metric", "")
+        form_txt = str(m.get("form_summary", "")).strip()
+        inj_txt = str(m.get("injuries", "")).strip()
+        dt_txt = str(m.get("match_date", ""))
+        lines.append(
+            f"{idx}. [{dt_txt}] {home} vs {away} | mutatók: {h_val}-{a_val} | forma/eredmény: {form_txt or 'n/a'} | hiányzók: {inj_txt or 'n/a'}"
+        )
+
+    matched_form = [
+        str(m.get("form_summary", "")).strip()
+        for m in last_10
+        if str(m.get("form_summary", "")).strip()
+        and (
+            not tokens
+            or any(
+                t in f"{m.get('home_team', '')} {m.get('away_team', '')} {m.get('form_summary', '')}".lower()
+                for t in tokens
+            )
+        )
+    ]
+    header = (
+        f"Utolsó {len(last_10)} rögzített meccs alapján (érintett formajegyek: {', '.join(matched_form[:10]) if matched_form else 'lásd alább'}):"
+    )
+    return header + "\n" + "\n".join(lines)
 
 
 def normalize_match_context(match_context: dict[str, str] | None) -> dict[str, str]:
@@ -203,11 +241,8 @@ def extract_hybrid_adjustments(
     model_name: str = "qwen/qwen3.8-27b",
 ) -> tuple[float, float, str, dict[str, float]]:
     ctx = normalize_match_context(match_context)
-    match_lines = [
-        f"{m['match_date']} | {m['league']} | {m['home_team']} ({m['home_metric']}) vs {m['away_team']} ({m['away_metric']}) | hiányzók: {m['injuries']} | forma: {m['form_summary']}"
-        for m in recent_matches
-    ]
-    web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records]
+    last_10_block = build_last_10_form_summary(recent_matches, active_texts)
+    web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
 
     prompt = f"""
 Aktuális pontos idő: {time_ctx["iso_local"]} (Dátum: {time_ctx["date_local"]}, Idő: {time_ctx["time_local"]})
@@ -215,24 +250,24 @@ Sportág: {sport}
 Opciók: {", ".join(active_texts)}
 Alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
 
+Legújabb sporteredmények és előző 10 meccs formája:
+{last_10_block}
+
 Kötelezően értékelendő meccs előtti és környezeti tényezők:
-1. Forma és pszichés állapot (győzelmi/vereségi széria, önbizalom, nyomás, kiesés/bajnoki cím/rangadó/tét nélküli meccs): {ctx["forma_es_psziches_allapot"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
+1. Forma és pszichés állapot (különösen az előző 10 meccs eredményei, győzelmi/vereségi/döntetlen széria, gól-/pontteljesítmény, önbizalom, nyomás, kiesés/bajnoki cím/rangadó/tét nélküli meccs): {ctx["forma_es_psziches_allapot"] or "Az előző 10 meccs eredményei, rekordok, jegyzetek és külső források alapján értékeld."}
 2. Naptár, utazás és pihenőidő (meccsek közötti napok, kupaterhelés, utazás, időeltolódás): {ctx["naptar_utazas_pihenoido"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
 3. Edzői taktika és rotáció (felállás, letámadás intenzitása, kontra/labdabirtoklás, alapemberek pihentetése): {ctx["edzoi_taktika_rotacio"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
 4. Öltözői és klubon belüli háttér (edzőváltás, csapategység/feszültség, átigazolási pletykák, fizetési gondok, szurkolói bojkott): {ctx["oltozoi_es_klub_hatter"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
 5. Helyszín, pálya és környezet (hazai pálya/szurkolók, borítás/gyep állapota, magaslati levegő, időjárás): {ctx["helyszin_palya_kornyezet"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
 6. Játékvezetői stílus (bírói stáb szigorúsága, lapok gyakorisága, engedékeny testi kontaktus): {ctx["jatekvezetoi_stilus"] or "A rendelkezésre álló rekordok, jegyzetek és külső források alapján értékeld."}
 
-Friss strukturált meccsrekordok:
-{chr(10).join(match_lines) if match_lines else "Nincs rekord."}
-
 Friss jegyzetek:
 {notes_text}
 
-Külső források:
+Külső eredmény- és formafiók (legújabb meccsek / előző 10 meccs):
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Értékeld mind a 6 tényezőt a hazai és vendég mutatóra gyakorolt hatásuk alapján, határozd meg a home_delta és away_delta értékeket, és adj rövid összefoglalót. Ne találj ki valószínűségeket.
+Feladat: Használd az előző 10 meccs formáját és a legújabb sporteredményeket a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket, és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is. Ne találj ki valószínűségeket.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "tenyezo_hatasok": {{
@@ -245,7 +280,7 @@ Válaszolj pontosan ilyen JSON formátumban:
   }},
   "home_delta": 0.0,
   "away_delta": 0.0,
-  "elemzes": "rövid indoklás"
+  "elemzes": "rövid indoklás az előző 10 meccs formájával"
 }}
 """
     try:
@@ -253,12 +288,12 @@ Válaszolj pontosan ilyen JSON formátumban:
         resp = client.chat.completions.create(
             model=model_name,
             temperature=0.1,
-            max_tokens=550,
+            max_tokens=600,
             response_format={"type": "json_object"},
             messages=[
                 {
                     "role": "system",
-                    "content": "Strukturált sportelemző paraméter-kinyerő vagy, aki mind a hat tényezőt (forma és pszichés állapot, naptár/utazás/pihenőidő, edzői taktika és rotáció, öltözői és klubon belüli háttér, helyszín/pálya/környezet, játékvezetői stílus) figyelembe veszi. Csak JSON-t adj vissza.",
+                    "content": "Strukturált sportelemző paraméter-kinyerő vagy, aki a legújabb sporteredményeket és különösen az előző 10 meccs formáját, valamint mind a hat tényezőt figyelembe veszi. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -285,7 +320,7 @@ Válaszolj pontosan ilyen JSON formátumban:
         else:
             a_delta = max(-2.5, min(2.5, -net_from_factors * 0.4))
 
-        summary = str(data.get("elemzes", "")).strip() or "Modellalapú becslés friss paraméterekkel."
+        summary = str(data.get("elemzes", "")).strip() or "Modellalapú becslés az előző 10 meccs formájával."
         return (
             round(base_home_metric + h_delta, 4),
             round(base_away_metric + a_delta, 4),
@@ -327,13 +362,14 @@ def estimate_options_with_ai(
         }
 
     active_texts = [text for _, text in active_items]
-    recent_matches = load_recent_matches(sport, active_texts)
-    notes_text = load_recent_notes(sport, active_texts)
+    recent_matches = load_recent_matches(sport, active_texts, days_lookback=90, limit=10)
+    notes_text = load_recent_notes(sport, active_texts, days_lookback=30)
     web_records = search_structured_web(
         query=" ".join(active_texts).strip(),
         sport=sport,
         as_of_date=time_ctx["date_local"],
         as_of_iso=time_ctx["iso_local"],
+        max_results=10,
     )
 
     adj_home, adj_away, summary, factor_impacts = extract_hybrid_adjustments(
@@ -367,4 +403,5 @@ def estimate_options_with_ai(
         "checked_at": time_ctx["iso_local"],
         "match_context": norm_ctx,
         "tenyezo_hatasok": factor_impacts,
+        "last_10_matches_count": len(recent_matches[:10]),
     }
