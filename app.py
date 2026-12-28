@@ -15,8 +15,16 @@ sport = st.selectbox(
     ["Labdarúgás", "Kosárlabda"],
 )
 
+col_home, col_away = st.columns(2)
+with col_home:
+    st.text_input("Hazai csapat", key="hazai_csapat")
+with col_away:
+    st.text_input("Vendég csapat", key="vendeg_csapat")
+
 if st.button("Adatgyűjtés és esélyek számítása"):
     current_options = [st.session_state.get(f"opcio_{i + 1}", "") for i in range(6)]
+    home_team = st.session_state.get("hazai_csapat", "").strip()
+    away_team = st.session_state.get("vendeg_csapat", "").strip()
     try:
         probs, summary, _ = estimate_options_with_ai(
             sport=sport,
@@ -25,6 +33,8 @@ if st.button("Adatgyűjtés és esélyek számítása"):
             away_metric=None,
             mutually_exclusive=False,
             match_context={k: "" for k in CONTEXT_KEYS},
+            home_team=home_team,
+            away_team=away_team,
             temperature=FIXED_LLM_TEMPERATURE,
         )
         st.session_state.eselyek = probs
