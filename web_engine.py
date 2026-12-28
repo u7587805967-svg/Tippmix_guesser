@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import unicodedata
 import urllib.parse
 from datetime import datetime
 from urllib.parse import urlencode
@@ -167,26 +168,149 @@ def _fetch_raw_url(url: str, eff_iso: str, api_key: str = "") -> str:
         return raw_bytes.decode(charset, errors="replace")
 
 
+def _strip_accents(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+def _normalize_team_variants(raw_name: str) -> list[str]:
+    cleaned = re.sub(r"\s+", " ", str(raw_name or "").strip())
+    if not cleaned:
+        return []
+    no_acc = _strip_accents(cleaned).lower()
+    low = cleaned.lower()
+
+    affixes = {
+        "fc", "sc", "cf", "fk", "sk", "ac", "as", "afc", "ssc", "rc", "cd", "ud", "sd",
+        "united", "utd", "city", "real", "inter", "sporting", "athletic", "atletico",
+        "dynamo", "dinamo", "lokomotiv", "spartak", "slavia", "sparta", "olympique",
+        "club", "deportivo", "calcio", "fútbol", "futbol", "team", "bc", "kk", "vsc", "tc",
+    }
+
+    variants: list[str] = []
+    for cand in (cleaned, _strip_accents(cleaned), low, no_acc):
+        c = cand.strip(" ,.;:!?()[]{}\"'")
+        if len(c) >= 2 and c not in variants:
+            variants.append(c)
+
+    words_no_acc = [w.strip(" ,.;:!?()[]{}\"'") for w in no_acc.split() if w.strip(" ,.;:!?()[]{}\"'")]
+    core_words = [w for w in words_no_acc if w not in affixes and len(w) > 1]
+    if core_words:
+        core_joined = " ".join(core_words)
+        if core_joined not in variants:
+            variants.append(core_joined)
+        for cw in core_words:
+            if len(cw) >= 3 and cw not in variants:
+                variants.append(cw)
+        if len(core_words) >= 2:
+            initials = "".join(w[0] for w in core_words if w)
+            if len(initials) >= 2 and initials not in variants:
+                variants.append(initials)
+
+    return variants
+
+
+def _extract_team_candidates(query: str) -> list[str]:
+    cleaned = re.sub(
+        r"\b(hazai|vendég|vendeg|döntetlen|dontetlen|nyer|győzelem|gyozelem|opció|opcio|1x2|win|draw|home|away|over|under|hendikep|handicap|gól|gol|pont|több|kevesebb|alatt|felett|meccs|mérkőzés|merkozes)\b",
+        " ",
+        query.lower(),
+        flags=re.I,
+    )
+    parts = re.split(r"\s+(?:vs\.?|v|-|–|—|/| ellen )\s+", cleaned)
+    candidates: list[str] = []
+    for p in parts:
+        tok = re.sub(r"[^\w\sáéíóöőúüű-]", " ", p).strip()
+        tok = re.sub(r"\s+", " ", tok)
+        if len(tok) >= 2 and tok not in candidates:
+            candidates.append(tok)
+    return candidates
+
+
 def _extract_query_terms(query: str) -> list[str]:
     cleaned = re.sub(
-        r"\b(hazai|vendég|vendeg|döntetlen|dontetlen|nyer|győzelem|gyozelem|opció|opcio|1x2|win|draw|home|away|over|under|hendikep)\b",
+        r"\b(hazai|vendég|vendeg|döntetlen|dontetlen|nyer|győzelem|gyozelem|opció|opcio|1x2|win|draw|home|away|over|under|hendikep|handicap|gól|gol|pont|több|kevesebb|alatt|felett)\b",
         " ",
         query.lower(),
         flags=re.I,
     )
     tokens = [w.strip(" ,.;:!?()[]{}\"'") for w in cleaned.split()]
-    return [t for t in tokens if len(t) > 1]
+    base = [t for t in tokens if len(t) > 1]
+    expanded: list[str] = []
+    for t in base:
+        for var in _normalize_team_variants(t):
+            if len(var) > 1 and var not in expanded:
+                expanded.append(var)
+    return expanded
+
+
+def _parse_iso_date(value: str) -> str:
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    m_iso = re.search(r"\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b", s)
+    if m_iso:
+        y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+    m_eu = re.search(r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b", s)
+    if m_eu:
+        d, mo, y = int(m_eu.group(1)), int(m_eu.group(2)), int(m_eu.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+    months = {
+        "jan": 1, "january": 1, "január": 1,
+        "feb": 2, "february": 2, "február": 2,
+        "mar": 3, "march": 3, "március": 3,
+        "apr": 4, "april": 4, "április": 4,
+        "may": 5, "május": 5,
+        "jun": 6, "june": 6, "június": 6,
+        "jul": 7, "july": 7, "július": 7,
+        "aug": 8, "august": 8, "augusztus": 8,
+        "sep": 9, "sept": 9, "september": 9, "szeptember": 9,
+        "oct": 10, "october": 10, "október": 10,
+        "nov": 11, "november": 11,
+        "dec": 12, "december": 12,
+    }
+    m_txt = re.search(
+        r"\b(jan(?:uary|uár)?|feb(?:ruary|ruár)?|mar(?:ch|cius)?|apr(?:il|ilis)?|may|május|jun(?:e|ius)?|jul(?:y|ius)?|aug(?:ust|usztus)?|sep(?:t|tember)?|oct(?:ober|óber)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2}),?\s+(20\d{2})\b",
+        s,
+        flags=re.I,
+    )
+    if m_txt:
+        mo = months.get(m_txt.group(1).lower(), 0)
+        d = int(m_txt.group(2))
+        y = int(m_txt.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+    return ""
 
 
 def _recency_key(record: dict) -> str:
-    ts = str(record.get("timestamp", "") or "")
-    m = re.search(r"\b(20\d{2}[-/]\d{2}[-/]\d{2})\b", ts)
-    if m:
-        return m.group(1).replace("/", "-")
-    m2 = re.search(r"\b(20\d{2}[-/]\d{2}[-/]\d{2})\b", str(record.get("text", "") or ""))
-    if m2:
-        return m2.group(1).replace("/", "-")
-    return ts
+    ts_parsed = _parse_iso_date(str(record.get("timestamp", "") or ""))
+    if ts_parsed:
+        return ts_parsed
+    txt_parsed = _parse_iso_date(str(record.get("text", "") or ""))
+    if txt_parsed:
+        return txt_parsed
+    return str(record.get("timestamp", "") or "")
+
+
+def _domain_signal_score(text: str) -> float:
+    low = _strip_accents(str(text or "").lower())
+    score = 0.0
+    if re.search(r"\b\d{1,2}\s*[-:]\s*\d{1,2}\b", low):
+        score += 2.5
+    for kw, pts in (
+        ("form", 1.5), ("last 10", 2.0), ("last 5", 1.5), ("results", 1.5),
+        ("fixtures", 1.2), ("standings", 1.5), ("table", 1.2), ("injur", 2.0),
+        ("suspended", 1.5), ("squad", 1.2), ("lineup", 1.2), ("xg", 1.5),
+        ("forma", 1.5), ("eredmeny", 1.5), ("tabella", 1.5), ("serul", 2.0),
+        ("eltilt", 1.5), ("keret", 1.2), ("meccs", 1.0), ("fordulo", 1.2),
+    ):
+        if kw in low:
+            score += pts
+    return score
 
 
 def _filter_records_by_date_and_query(
@@ -195,7 +319,7 @@ def _filter_records_by_date_and_query(
     max_results: int,
     as_of_date: str = "",
 ) -> list[dict]:
-    cutoff_date = as_of_date[:10] if as_of_date else ""
+    cutoff_date = _parse_iso_date(as_of_date) or (as_of_date[:10] if as_of_date else "")
     filtered_by_date: list[dict] = []
     for r in records:
         rec_date = _recency_key(r)
@@ -207,21 +331,31 @@ def _filter_records_by_date_and_query(
     pool_base = filtered_by_date if filtered_by_date else records
     terms = _extract_query_terms(query)
     if not terms:
-        ordered = sorted(pool_base, key=_recency_key, reverse=True)
+        ordered = sorted(
+            pool_base,
+            key=lambda x: (_domain_signal_score(f"{x.get('source', '')} {x.get('text', '')}"), _recency_key(x)),
+            reverse=True,
+        )
         return ordered[:max_results]
 
-    scored: list[tuple[int, str, dict]] = []
+    scored: list[tuple[float, str, dict]] = []
     for r in pool_base:
-        blob = f"{r.get('source', '')} {r.get('text', '')}".lower()
+        blob_raw = f"{r.get('source', '')} {r.get('text', '')}"
+        blob = _strip_accents(blob_raw.lower())
         hits = sum(1 for term in terms if term in blob)
         if hits > 0:
-            scored.append((hits, _recency_key(r), r))
+            total_pts = float(hits) * 2.0 + _domain_signal_score(blob_raw)
+            scored.append((total_pts, _recency_key(r), r))
 
     if scored:
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in scored[:max_results]]
 
-    ordered = sorted(pool_base, key=_recency_key, reverse=True)
+    ordered = sorted(
+        pool_base,
+        key=lambda x: (_domain_signal_score(f"{x.get('source', '')} {x.get('text', '')}"), _recency_key(x)),
+        reverse=True,
+    )
     return ordered[:max_results]
 
 
@@ -342,31 +476,41 @@ def _parse_payload_records(
 
 
 def _sport_keresesi_kifejezesek(query: str, sport: str = "", as_of_date: str = "") -> list[str]:
-    terms = _extract_query_terms(query)
-    subject = " ".join(terms).strip() or query.strip()
+    team_chunks = _extract_team_candidates(query)
     s = _aktualis_szezon_infok()
-    date_tag = as_of_date[:10].strip() if as_of_date else s["current_year"]
-    period_tag = f"{s['prev_year']} {s['current_year']} {s['season_dash']} before {date_tag}".strip()
+    date_tag = _parse_iso_date(as_of_date) or (as_of_date[:10].strip() if as_of_date else s["current_year"])
+    season_tag = f"{s['season_dash']} {s['current_year']}"
 
     if sport == "Labdarúgás":
-        sport_terms = f"football soccer {period_tag} last 10 matches form injuries"
+        sport_kw = "football soccer"
     elif sport == "Kosárlabda":
-        sport_terms = f"basketball {period_tag} last 10 games form injuries"
+        sport_kw = "basketball"
     else:
-        sport_terms = f"sports {period_tag} last 10 matches form injuries"
+        sport_kw = "sports"
 
-    variants = [
-        f"{subject} {sport_terms}".strip(),
-        f"{subject} injury news team form before {date_tag}".strip(),
-    ]
+    variants: list[str] = []
+    if team_chunks:
+        for t in team_chunks[:3]:
+            t_vars = _normalize_team_variants(t)
+            primary = t_vars[0] if t_vars else t
+            alt = t_vars[1] if len(t_vars) > 1 else primary
+            variants.append(f"{primary} {sport_kw} results form last 10 matches {season_tag}".strip())
+            variants.append(f"{alt} injury news squad standings {date_tag}".strip())
+    else:
+        terms = _extract_query_terms(query)
+        subject = " ".join(terms[:4]).strip() or query.strip()
+        variants.append(f"{subject} {sport_kw} results form last 10 matches {season_tag}".strip())
+        variants.append(f"{subject} injury news team form {date_tag}".strip())
+
     seen: list[str] = []
     for v in variants:
-        if v and v not in seen:
-            seen.append(v)
-    return seen
+        v_clean = re.sub(r"\s+", " ", v).strip()
+        if v_clean and v_clean not in seen:
+            seen.append(v_clean)
+    return seen[:6]
 
 
-def _bing_ingyenes_kereses(query: str, max_results: int = 5) -> list[dict]:
+def _bing_ingyenes_kereses(query: str, max_results: int = 7) -> list[dict]:
     results: list[dict] = []
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -461,8 +605,8 @@ def _letolt_es_tisztit_html(url: str, timeout: int = 6) -> str:
 
 
 def _bm25_pontszam(query: str, szoveg: str) -> float:
-    tokens = [w for w in szoveg.lower().split() if w]
-    q_tokens = [w for w in query.lower().split() if w]
+    tokens = [_strip_accents(w).lower() for w in szoveg.split() if w]
+    q_tokens = _extract_query_terms(query)
     if not tokens or not q_tokens:
         return 0.0
     bm25 = BM25Okapi([tokens])
@@ -491,10 +635,11 @@ def _kiemel_relevans_ablakokat(query: str, full_text: str, max_chars: int = 2400
     q_words = set(_extract_query_terms(query)) or {w.lower() for w in query.split() if len(w) > 2}
     scored_windows: list[tuple[float, str]] = []
     for chunk in windows:
-        c_low = chunk.lower()
+        c_low = _strip_accents(chunk.lower())
         overlap = sum(1 for w in q_words if w in c_low)
         recency_bonus = 2.5 if any(yr in c_low for yr in recent_years) else 0.0
-        score = _bm25_pontszam(query, chunk) + (overlap * 2.0) + recency_bonus
+        signal_bonus = _domain_signal_score(chunk)
+        score = _bm25_pontszam(query, chunk) + (overlap * 2.5) + recency_bonus + signal_bonus
         scored_windows.append((score, chunk))
 
     scored_windows.sort(key=lambda x: x[0], reverse=True)
@@ -559,7 +704,7 @@ def _sport_web_kereses(
         if HAS_DDGS:
             try:
                 with DDGS() as ddgs:
-                    for rank, r in enumerate(ddgs.text(sq, max_results=4)):
+                    for rank, r in enumerate(ddgs.text(sq, max_results=7)):
                         url = r.get("href")
                         if url and url not in seen_urls:
                             seen_urls.add(url)
@@ -573,25 +718,24 @@ def _sport_web_kereses(
             except Exception:
                 pass
 
-        if len(raw_results) < 8:
-            for rank, b_item in enumerate(_bing_ingyenes_kereses(sq, max_results=4)):
-                url = b_item["url"]
-                if url and url not in seen_urls:
-                    seen_urls.add(url)
-                    raw_results.append({
-                        "title": b_item["title"],
-                        "url": url,
-                        "snippet": b_item["snippet"],
-                        "initial_rank": rank + 1,
-                        "query_idx": q_idx,
-                    })
+        for rank, b_item in enumerate(_bing_ingyenes_kereses(sq, max_results=7)):
+            url = b_item["url"]
+            if url and url not in seen_urls:
+                seen_urls.add(url)
+                raw_results.append({
+                    "title": b_item["title"],
+                    "url": url,
+                    "snippet": b_item["snippet"],
+                    "initial_rank": rank + 1,
+                    "query_idx": q_idx,
+                })
 
     fetched_data: list[dict] = []
     if raw_results:
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
             future_to_item = {
                 executor.submit(_letolt_es_tisztit_html, item["url"]): item
-                for item in raw_results[:8]
+                for item in raw_results[:12]
             }
             for future in concurrent.futures.as_completed(future_to_item):
                 item = future_to_item[future]
@@ -605,13 +749,15 @@ def _sport_web_kereses(
                 else:
                     content = item["snippet"]
 
-                bm25_score = _bm25_pontszam(query, f"{item['title']} {content}")
+                combined_txt = f"{item['title']} {content}"
+                bm25_score = _bm25_pontszam(query, combined_txt)
                 rrf_score = 1.0 / (60 + item["initial_rank"])
+                signal_score = _domain_signal_score(combined_txt)
                 fetched_data.append({
                     "source": item["title"] or item["url"],
                     "timestamp": eff_iso,
                     "text": content[:900],
-                    "score": bm25_score + (rrf_score * 15.0),
+                    "score": bm25_score + (rrf_score * 15.0) + signal_score,
                 })
 
         fetched_data.sort(key=lambda x: x["score"], reverse=True)
