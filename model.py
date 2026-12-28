@@ -25,25 +25,97 @@ def dixon_coles_tau(h: int, a: int, lam_h: float, lam_a: float, rho: float = -0.
     return 1.0
 
 
+def build_score_matrix_dixon_coles(
+    xg_home: float, xg_away: float, rho: float = -0.10, max_goals: int = 8
+) -> np.ndarray:
+    lam_h = max(0.05, float(xg_home))
+    lam_a = max(0.05, float(xg_away))
+    matrix = np.zeros((max_goals + 1, max_goals + 1), dtype=float)
+    for h in range(max_goals + 1):
+        ph = poisson_pmf(h, lam_h)
+        for a in range(max_goals + 1):
+            pa = poisson_pmf(a, lam_a)
+            matrix[h, a] = max(0.0, ph * pa * dixon_coles_tau(h, a, lam_h, lam_a, rho))
+    total = float(np.sum(matrix))
+    if total <= 0.0:
+        return np.full((max_goals + 1, max_goals + 1), 1.0 / ((max_goals + 1) ** 2))
+    return matrix / total
+
+
 def match_1x2_dixon_coles(
     xg_home: float, xg_away: float, rho: float = -0.10, max_goals: int = 8
 ) -> dict[str, float]:
-    p_h = p_d = p_a = 0.0
-    for h in range(max_goals + 1):
-        ph = poisson_pmf(h, xg_home)
-        for a in range(max_goals + 1):
-            pa = poisson_pmf(a, xg_away)
-            p = ph * pa * dixon_coles_tau(h, a, xg_home, xg_away, rho)
-            if h > a:
-                p_h += p
-            elif h == a:
-                p_d += p
-            else:
-                p_a += p
-    total = p_h + p_d + p_a
+    mat = build_score_matrix_dixon_coles(xg_home, xg_away, rho=rho, max_goals=max_goals)
+    h_idx = np.arange(max_goals + 1)[:, None]
+    a_idx = np.arange(max_goals + 1)[None, :]
+    p_h = float(np.sum(mat[h_idx > a_idx]))
+    p_d = float(np.sum(mat[h_idx == a_idx]))
+    p_v = float(np.sum(mat[h_idx < a_idx]))
+    total = p_h + p_d + p_v
     if total <= 0.0:
         return {"H": 1.0 / 3.0, "D": 1.0 / 3.0, "V": 1.0 / 3.0}
-    return {"H": p_h / total, "D": p_d / total, "V": p_a / total}
+    return {"H": p_h / total, "D": p_d / total, "V": p_v / total}
+
+
+def matrix_over_under_prob(
+    xg_home: float,
+    xg_away: float,
+    line: float,
+    over: bool = True,
+    rho: float = -0.10,
+    max_goals: int = 8,
+) -> float:
+    mat = build_score_matrix_dixon_coles(xg_home, xg_away, rho=rho, max_goals=max_goals)
+    h_idx = np.arange(max_goals + 1)[:, None]
+    a_idx = np.arange(max_goals + 1)[None, :]
+    tot = h_idx + a_idx
+    if over:
+        prob = float(np.sum(mat[tot > line]))
+    else:
+        prob = float(np.sum(mat[tot < line]))
+    return max(0.0, min(1.0, prob))
+
+
+def matrix_team_goals_prob(
+    xg_home: float,
+    xg_away: float,
+    team: str,
+    line: float,
+    at_least: bool = True,
+    rho: float = -0.10,
+    max_goals: int = 8,
+) -> float:
+    mat = build_score_matrix_dixon_coles(xg_home, xg_away, rho=rho, max_goals=max_goals)
+    if team == "away":
+        marginal = np.sum(mat, axis=0)
+    else:
+        marginal = np.sum(mat, axis=1)
+    goals = np.arange(max_goals + 1)
+    if at_least:
+        k_req = max(1, int(math.ceil(line - 1e-9)))
+        prob = float(np.sum(marginal[goals >= k_req]))
+    else:
+        prob = float(np.sum(marginal[goals < line]))
+    return max(0.0, min(1.0, prob))
+
+
+def matrix_handicap_prob(
+    xg_home: float,
+    xg_away: float,
+    line: float,
+    side: str = "home",
+    rho: float = -0.10,
+    max_goals: int = 8,
+) -> float:
+    mat = build_score_matrix_dixon_coles(xg_home, xg_away, rho=rho, max_goals=max_goals)
+    h_idx = np.arange(max_goals + 1)[:, None]
+    a_idx = np.arange(max_goals + 1)[None, :]
+    if side == "away":
+        adj_diff = (a_idx - h_idx) + float(line)
+    else:
+        adj_diff = (h_idx - a_idx) + float(line)
+    prob = float(np.sum(mat[adj_diff > 1e-9]))
+    return max(0.0, min(1.0, prob))
 
 
 def two_way_rating_prob(rating_a: float, rating_b: float, scale: float = 10.0) -> tuple[float, float]:
@@ -233,6 +305,7 @@ def compute_team_strengths_from_history(
     as_of_date: str | None = None,
     half_life_days: float = 45.0,
     home_advantage: float | None = None,
+    prior_weight: float = 4.0,
     db_path: Path = DB_PATH,
 ) -> dict[str, object]:
     init_db(db_path)
@@ -261,6 +334,8 @@ def compute_team_strengths_from_history(
             "home_metric": default_home_metric,
             "away_metric": default_away_metric,
             "matches_used": 0,
+            "home_matches_used": 0,
+            "away_matches_used": 0,
             "team_ratings": {},
         }
 
@@ -275,6 +350,7 @@ def compute_team_strengths_from_history(
     team_attack_val: dict[str, float] = {}
     team_defense_w: dict[str, float] = {}
     team_defense_val: dict[str, float] = {}
+    team_match_counts: dict[str, int] = {}
     elo_ratings: dict[str, float] = {}
 
     for r in rows:
@@ -300,12 +376,14 @@ def compute_team_strengths_from_history(
         w_a_sum += weight
 
         if h_team:
+            team_match_counts[h_team] = team_match_counts.get(h_team, 0) + 1
             team_attack_w[h_team] = team_attack_w.get(h_team, 0.0) + weight
             team_attack_val[h_team] = team_attack_val.get(h_team, 0.0) + weight * h_val
             team_defense_w[h_team] = team_defense_w.get(h_team, 0.0) + weight
             team_defense_val[h_team] = team_defense_val.get(h_team, 0.0) + weight * a_val
 
         if a_team:
+            team_match_counts[a_team] = team_match_counts.get(a_team, 0) + 1
             team_attack_w[a_team] = team_attack_w.get(a_team, 0.0) + weight
             team_attack_val[a_team] = team_attack_val.get(a_team, 0.0) + weight * a_val
             team_defense_w[a_team] = team_defense_w.get(a_team, 0.0) + weight
@@ -327,20 +405,23 @@ def compute_team_strengths_from_history(
 
     avg_h = (weighted_home_for / w_h_sum) if w_h_sum > 0 else default_home_metric
     avg_a = (weighted_away_for / w_a_sum) if w_a_sum > 0 else default_away_metric
+    prior_w = max(0.0, float(prior_weight))
 
     h_key = home_team.strip()
     a_key = away_team.strip()
 
     if h_key and h_key in team_attack_w and team_attack_w[h_key] > 0:
-        h_att = team_attack_val[h_key] / team_attack_w[h_key]
-        h_def = team_defense_val[h_key] / team_defense_w[h_key]
+        w_h = team_attack_w[h_key]
+        h_att = (team_attack_val[h_key] + prior_w * avg_h) / (w_h + prior_w)
+        h_def = (team_defense_val[h_key] + prior_w * avg_a) / (w_h + prior_w)
     else:
         h_att = avg_h
         h_def = avg_a
 
     if a_key and a_key in team_attack_w and team_attack_w[a_key] > 0:
-        a_att = team_attack_val[a_key] / team_attack_w[a_key]
-        a_def = team_defense_val[a_key] / team_defense_w[a_key]
+        w_a = team_attack_w[a_key]
+        a_att = (team_attack_val[a_key] + prior_w * avg_a) / (w_a + prior_w)
+        a_def = (team_defense_val[a_key] + prior_w * avg_h) / (w_a + prior_w)
     else:
         a_att = avg_a
         a_def = avg_h
@@ -358,6 +439,8 @@ def compute_team_strengths_from_history(
         "home_metric": round(home_metric, 3),
         "away_metric": round(away_metric, 3),
         "matches_used": len(rows),
+        "home_matches_used": team_match_counts.get(h_key, 0),
+        "away_matches_used": team_match_counts.get(a_key, 0),
         "team_ratings": {k: round(v, 1) for k, v in elo_ratings.items()},
     }
 
@@ -369,8 +452,8 @@ def apply_context_numeric_adjustments(
     match_context: dict[str, str] | None = None,
 ) -> tuple[float, float, dict[str, float]]:
     ctx = match_context or {}
-    scale = 0.08 if sport == "Labdarúgás" else 1.5
-    max_shift = 0.45 if sport == "Labdarúgás" else 8.0
+    scale = 0.06 if sport == "Labdarúgás" else 1.2
+    max_shift = 0.35 if sport == "Labdarúgás" else 6.0
     min_val = 0.20 if sport == "Labdarúgás" else 20.0
 
     h_shift = 0.0
@@ -498,6 +581,8 @@ def backtest_out_of_sample(
     df_matches: pd.DataFrame,
     sport: str,
     half_life_days: float = 45.0,
+    rho: float | None = None,
+    prior_weight: float = 4.0,
 ) -> dict[str, object]:
     if df_matches.empty or len(df_matches) < 2:
         return {"evaluated": 0, "brier_score": None, "log_loss": None, "hit_rate": None}
@@ -526,13 +611,17 @@ def backtest_out_of_sample(
             a_for += w * float(pr["away_metric"])
             w_sum += w
 
-        base_h = (h_for / w_sum) if w_sum > 0 else 1.45
-        base_a = (a_for / w_sum) if w_sum > 0 else 1.15
+        avg_h = (h_for / w_sum) if w_sum > 0 else (1.45 if sport == "Labdarúgás" else 110.0)
+        avg_a = (a_for / w_sum) if w_sum > 0 else (1.15 if sport == "Labdarúgás" else 107.0)
+        base_h = (avg_h * len(past_slice) + prior_weight * avg_h) / max(1.0, len(past_slice) + prior_weight)
+        base_a = (avg_a * len(past_slice) + prior_weight * avg_a) / max(1.0, len(past_slice) + prior_weight)
+
         probs = compute_sport_probabilities(
             sport=sport,
             home_strength=base_h,
             away_strength=base_a,
             num_options=2 if sport == "Kosárlabda" else 3,
+            rho=rho,
         )
         p_home = max(1e-6, min(1.0 - 1e-6, float(probs[0])))
         actual_home = 1.0 if float(row["home_metric"]) > float(row["away_metric"]) else 0.0
