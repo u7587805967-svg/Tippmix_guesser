@@ -698,4 +698,4 @@ def search_structured_web(
         )
         records.extend(web_fallback)
 
-    return _filter_records_by_date_and_query(records, query, max_results, as_of_date=eff_date)[:max_results]
+    return _filter_records_by_date_and_query(records, query, max_results, as_of_date=eff_date)
