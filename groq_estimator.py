@@ -9,6 +9,9 @@ from model import (
     apply_context_numeric_adjustments,
     compute_sport_probabilities,
     compute_team_strengths_from_history,
+    matrix_handicap_prob,
+    matrix_over_under_prob,
+    matrix_team_goals_prob,
     normalize_probabilities,
     poisson_pmf,
 )
@@ -60,17 +63,17 @@ def normalize_match_context(match_context: dict[str, str] | None) -> dict[str, s
 
 def _detect_market_type(active_texts: list[str]) -> str:
     joined = " ".join(active_texts).lower()
-    if any(k in joined for k in ("over", "under", "több mint", "kevesebb mint", "gól", "gol", "pont")):
-        return "over_under"
-    if any(k in joined for k in ("hendikep", "handicap", "+", "-")):
-        return "handicap"
-    if any(k in joined for k in ("döntetlen", "x", "draw")):
+    if any(k in joined for k in ("döntetlen", "x", "draw", "1x2")):
         return "1x2"
+    if any(k in joined for k in ("over", "under", "több mint", "kevesebb mint", "felett", "alatt", "összes gól", "összes pont")):
+        return "over_under"
+    if any(k in joined for k in ("hendikep", "handicap")):
+        return "handicap"
     return "general"
 
 
 def _parse_threshold(text: str) -> float | None:
-    m = re.search(r"(\d+(?:[.,]\d+)?)", text)
+    m = re.search(r"(?<![a-z0-9])([+-]?\d+(?:[.,]\d+)?)", text.lower())
     if not m:
         return None
     try:
@@ -93,6 +96,7 @@ def _option_occurrence_probs(
     mutually_exclusive: bool,
     home_team: str = "",
     away_team: str = "",
+    rho: float | None = None,
 ) -> list[float]:
     if mutually_exclusive:
         raw_probs = compute_sport_probabilities(
@@ -100,16 +104,20 @@ def _option_occurrence_probs(
             home_strength=adj_home,
             away_strength=adj_away,
             num_options=len(active_texts),
+            rho=rho,
         )
         return normalize_probabilities(raw_probs, mutually_exclusive=True)
 
     market = _detect_market_type(active_texts)
+    eff_rho = -0.10 if rho is None else rho
+
     if sport == "Labdarúgás":
         base_1x2 = compute_sport_probabilities(
             sport="Labdarúgás",
             home_strength=adj_home,
             away_strength=adj_away,
             num_options=3,
+            rho=eff_rho,
         )
         p_h, p_d, p_v = base_1x2[0], base_1x2[1], base_1x2[2]
     else:
@@ -118,6 +126,7 @@ def _option_occurrence_probs(
             home_strength=adj_home,
             away_strength=adj_away,
             num_options=2,
+            rho=eff_rho,
         )
         p_h, p_d, p_v = base_2w[0], 0.0, base_2w[1]
 
@@ -135,35 +144,38 @@ def _option_occurrence_probs(
             or (a_low and a_low in low)
         )
         if has_team_goal and sport == "Labdarúgás":
-            line = _parse_threshold(low) or 1.0
-            if any(k in low for k in ("vendég", "vendeg", "away")) or (a_low and a_low in low and not (h_low and h_low in low)):
-                lam = adj_away
-            else:
-                lam = adj_home
+            line = _parse_threshold(low)
+            if line is None:
+                line = 1.0
+            is_away = any(k in low for k in ("vendég", "vendeg", "away")) or (
+                a_low and a_low in low and not (h_low and h_low in low)
+            )
+            side = "away" if is_away else "home"
             if any(k in low for k in ("kevesebb", "alatt", "under", "nem lő", "nem lo")):
-                p = 1.0 - _poisson_at_least(line, lam)
+                p = matrix_team_goals_prob(adj_home, adj_away, team=side, line=abs(line), at_least=False, rho=eff_rho)
             else:
-                p = _poisson_at_least(line, lam)
-        elif market == "over_under":
+                p = matrix_team_goals_prob(adj_home, adj_away, team=side, line=abs(line), at_least=True, rho=eff_rho)
+        elif market == "over_under" or any(k in low for k in ("over", "under", "több mint", "kevesebb mint", "felett", "alatt")):
             line = _parse_threshold(low)
             if line is None:
                 line = 2.5 if sport == "Labdarúgás" else 215.0
-            scale = 0.85 if sport == "Labdarúgás" else 14.0
-            p_over = 1.0 / (1.0 + math.exp(-(total_expected - line) / max(0.1, scale)))
-            if any(k in low for k in ("under", "kevesebb", "alatt")):
-                p = 1.0 - p_over
+            is_under = any(k in low for k in ("under", "kevesebb", "alatt"))
+            if sport == "Labdarúgás":
+                p = matrix_over_under_prob(adj_home, adj_away, line=abs(line), over=not is_under, rho=eff_rho)
             else:
-                p = p_over
-        elif market == "handicap":
+                scale = 14.0
+                p_over = 1.0 / (1.0 + math.exp(-(total_expected - abs(line)) / max(0.1, scale)))
+                p = (1.0 - p_over) if is_under else p_over
+        elif market == "handicap" or any(k in low for k in ("hendikep", "handicap")):
             line = _parse_threshold(low) or 0.0
-            if "-" in low:
-                line = -abs(line)
-            scale = 1.1 if sport == "Labdarúgás" else 10.0
-            if any(k in low for k in ("vendég", "2", "away")) or (a_low and a_low in low):
-                eff_margin = (-margin_diff) + line
+            is_away = any(k in low for k in ("vendég", "2", "away")) or (a_low and a_low in low)
+            side = "away" if is_away else "home"
+            if sport == "Labdarúgás":
+                p = matrix_handicap_prob(adj_home, adj_away, line=line, side=side, rho=eff_rho)
             else:
-                eff_margin = margin_diff + line
-            p = 1.0 / (1.0 + math.exp(-eff_margin / max(0.1, scale)))
+                scale = 10.0
+                eff_margin = ((-margin_diff) + line) if is_away else (margin_diff + line)
+                p = 1.0 / (1.0 + math.exp(-eff_margin / max(0.1, scale)))
         else:
             if any(k in low for k in ("döntetlen", "x", "draw")):
                 p = p_d if sport == "Labdarúgás" else 0.0
@@ -178,14 +190,31 @@ def _option_occurrence_probs(
     return normalize_probabilities(out, mutually_exclusive=False)
 
 
+def _compute_dynamic_model_weight(
+    history_matches_used: int,
+    home_matches_used: int,
+    away_matches_used: int,
+    live_records_count: int,
+) -> float:
+    team_samples = min(home_matches_used, away_matches_used)
+    evidence_score = (
+        min(1.0, history_matches_used / 30.0) * 0.35
+        + min(1.0, team_samples / 8.0) * 0.45
+        + min(1.0, live_records_count / 6.0) * 0.20
+    )
+    weight = 0.55 + (0.30 * evidence_score)
+    return round(max(0.55, min(0.85, weight)), 4)
+
+
 def _blend_with_llm_estimates(
     model_probs: list[float],
     raw_llm_pcts: object,
     mutually_exclusive: bool,
     model_weight: float = 0.65,
+    max_llm_shift: float = 0.18,
 ) -> list[float]:
     if not isinstance(raw_llm_pcts, list) or len(raw_llm_pcts) != len(model_probs):
-        return model_probs
+        return normalize_probabilities(model_probs, mutually_exclusive=mutually_exclusive)
 
     llm_probs: list[float] = []
     for item in raw_llm_pcts:
@@ -195,11 +224,18 @@ def _blend_with_llm_estimates(
                 val = val / 100.0
             llm_probs.append(max(0.01, min(0.99, val)))
         except Exception:
-            return model_probs
+            return normalize_probabilities(model_probs, mutually_exclusive=mutually_exclusive)
 
     w_model = max(0.0, min(1.0, float(model_weight)))
     w_llm = 1.0 - w_model
-    blended = [w_model * mp + w_llm * lp for mp, lp in zip(model_probs, llm_probs)]
+    cap = max(0.02, min(0.50, float(max_llm_shift)))
+
+    blended: list[float] = []
+    for mp, lp in zip(model_probs, llm_probs):
+        raw_mix = w_model * mp + w_llm * lp
+        clamped_mix = max(mp - cap, min(mp + cap, raw_mix))
+        blended.append(max(0.0, min(1.0, clamped_mix)))
+
     return normalize_probabilities(blended, mutually_exclusive=mutually_exclusive)
 
 
@@ -265,11 +301,13 @@ def extract_hybrid_adjustments(
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
     temperature: float = 0.1,
+    has_numeric_context_shift: bool = False,
 ) -> tuple[float, float, str, dict[str, float], list[float] | None]:
     ctx = normalize_match_context(match_context)
     web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
-    max_delta = 0.45 if sport == "Labdarúgás" else 6.0
-    factor_cap = 0.12 if sport == "Labdarúgás" else 1.5
+    delta_scale = 0.75 if has_numeric_context_shift else 1.0
+    max_delta = (0.45 if sport == "Labdarúgás" else 6.0) * delta_scale
+    factor_cap = (0.12 if sport == "Labdarúgás" else 1.5) * delta_scale
     safe_temp = max(0.0, min(1.5, float(temperature)))
 
     prompt = f"""
@@ -289,7 +327,7 @@ Kötelezően értékelendő meccs előtti és környezeti tényezők:
 Internetről beolvasott élő források (legújabb sporteredmények / előző 10 meccs / nyílt adatforrások / weblapadatok):
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Használd az internetről beolvasott legújabb sporteredményeket és az előző 10 meccs formáját a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket (legfeljebb ±{max_delta}), add meg opciókként a becsult_szazalek listát (0-100 közötti becslés minden aktív opcióra), és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is.
+Feladat: Használd az internetről beolvasott legújabb sporteredményeket és az előző 10 meccs formáját a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket (legfeljebb ±{round(max_delta, 4)}), add meg opciókként a becsult_szazalek listát (0-100 közötti becslés minden aktív opcióra), és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "tenyezo_hatasok": {{
@@ -400,6 +438,7 @@ def estimate_options_with_ai(
         away_metric=resolved_away,
         match_context=norm_ctx,
     )
+    has_num_shift = any(abs(v) > 1e-9 for v in numeric_ctx_deltas.values())
 
     if not active_items:
         return result, "Nem adtál meg kitöltött opciót.", {
@@ -411,6 +450,8 @@ def estimate_options_with_ai(
             "match_context": norm_ctx,
             "tenyezo_hatasok": numeric_ctx_deltas,
             "history_matches_used": strength_info["matches_used"],
+            "home_matches_used": strength_info.get("home_matches_used", 0),
+            "away_matches_used": strength_info.get("away_matches_used", 0),
         }
 
     active_texts = [text for _, text in active_items]
@@ -435,6 +476,7 @@ def estimate_options_with_ai(
         api_key=api_key,
         model_name=model_name,
         temperature=temperature,
+        has_numeric_context_shift=has_num_shift,
     )
 
     model_probs = _option_occurrence_probs(
@@ -447,11 +489,19 @@ def estimate_options_with_ai(
         away_team=away_team,
     )
 
+    model_weight = _compute_dynamic_model_weight(
+        history_matches_used=int(strength_info.get("matches_used", 0) or 0),
+        home_matches_used=int(strength_info.get("home_matches_used", 0) or 0),
+        away_matches_used=int(strength_info.get("away_matches_used", 0) or 0),
+        live_records_count=len(web_records),
+    )
+
     final_probs = _blend_with_llm_estimates(
         model_probs=model_probs,
         raw_llm_pcts=raw_llm_pcts,
         mutually_exclusive=mutually_exclusive,
-        model_weight=0.65,
+        model_weight=model_weight,
+        max_llm_shift=0.18,
     )
 
     try:
@@ -488,4 +538,7 @@ def estimate_options_with_ai(
         "tenyezo_hatasok": combined_factors,
         "live_records_count": len(web_records),
         "history_matches_used": strength_info["matches_used"],
+        "home_matches_used": strength_info.get("home_matches_used", 0),
+        "away_matches_used": strength_info.get("away_matches_used", 0),
+        "model_weight": model_weight,
     }
