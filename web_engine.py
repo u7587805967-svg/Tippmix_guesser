@@ -636,7 +636,7 @@ def _sport_web_kereses(
         )
         results.extend(archive_records)
 
-    return _filter_records_by_date_and_query(results, query, max_sources, as_of_date=eff_date)[:max_results]
+    return _filter_records_by_date_and_query(results, query, max_sources, as_of_date=eff_date)[:max_sources]
 
 
 def search_structured_web(
@@ -698,4 +698,4 @@ def search_structured_web(
         )
         records.extend(web_fallback)
 
-    return _filter_records_by_date_and_query(records, query, max_results, as_of_date=eff_date)
+    return _filter_records_by_date_and_query(records, query, max_results, as_of_date=eff_date)[:max_results]
