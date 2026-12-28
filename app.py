@@ -21,7 +21,7 @@ if st.button("Adatgyűjtés és esélyek számítása"):
             options=current_options,
             home_metric=1.45,
             away_metric=1.15,
-            mutually_exclusive=True,
+            mutually_exclusive=False,
         )
         st.session_state.eselyek = probs
         st.session_state.elemzes = summary
