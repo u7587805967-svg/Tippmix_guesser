@@ -49,10 +49,10 @@ def _get_football_urls(now: datetime | None = None) -> tuple[str, ...]:
     return (
         f"https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data/ENG_1_premier-league/results_{s['season_short']}.csv",
         f"https://cdn.jsdelivr.net/gh/oladeeayo/open-matchday@master/data/ENG_1_premier-league/results_{s['season_short']}.csv",
-        "https://fbref.com/en/comps/9/schedule/Premier-League-Scores-and-Fixtures",
-        "https://fbref.com/en/comps/9/Premier-League-Stats",
         f"https://www.football-data.co.uk/mmz4281/{s['season_short']}/E0.csv",
         f"https://www.football-data.co.uk/mmz4281/{s['season_short']}/SP1.csv",
+        "https://fbref.com/en/comps/9/schedule/Premier-League-Scores-and-Fixtures",
+        "https://fbref.com/en/comps/9/Premier-League-Stats",
     )
 
 
@@ -62,7 +62,6 @@ def _get_basketball_urls(now: datetime | None = None) -> tuple[str, ...]:
         f"https://www.basketball-reference.com/leagues/NBA_{s['nba_season_year']}_games.html",
         f"https://www.basketball-reference.com/leagues/NBA_{s['nba_season_year']}_standings.html",
         f"https://www.basketball-reference.com/leagues/NBA_{s['nba_season_year']}_ratings.html",
-        f"https://www.basketball-reference.com/leagues/NBA_{s['nba_season_year']}_games-december.html",
     )
 
 
@@ -293,7 +292,7 @@ def _recency_key(record: dict) -> str:
     txt_parsed = _parse_iso_date(str(record.get("text", "") or ""))
     if txt_parsed:
         return txt_parsed
-    return str(record.get("timestamp", "") or "")
+    return ""
 
 
 def _domain_signal_score(text: str) -> float:
@@ -320,15 +319,23 @@ def _filter_records_by_date_and_query(
     as_of_date: str = "",
 ) -> list[dict]:
     cutoff_date = _parse_iso_date(as_of_date) or (as_of_date[:10] if as_of_date else "")
-    filtered_by_date: list[dict] = []
+    strict_dated: list[dict] = []
+    undated: list[dict] = []
+
     for r in records:
         rec_date = _recency_key(r)
-        if cutoff_date and re.match(r"^20\d{2}-\d{2}-\d{2}$", rec_date):
-            if rec_date > cutoff_date:
+        if rec_date and re.match(r"^20\d{2}-\d{2}-\d{2}$", rec_date):
+            if cutoff_date and rec_date > cutoff_date:
                 continue
-        filtered_by_date.append(r)
+            strict_dated.append(r)
+        else:
+            undated.append(r)
 
-    pool_base = filtered_by_date if filtered_by_date else records
+    if cutoff_date:
+        pool_base = strict_dated if strict_dated else [r for r in undated if _domain_signal_score(str(r.get("text", ""))) >= 2.0]
+    else:
+        pool_base = strict_dated + undated
+
     terms = _extract_query_terms(query)
     if not terms:
         ordered = sorted(
@@ -351,12 +358,7 @@ def _filter_records_by_date_and_query(
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in scored[:max_results]]
 
-    ordered = sorted(
-        pool_base,
-        key=lambda x: (_domain_signal_score(f"{x.get('source', '')} {x.get('text', '')}"), _recency_key(x)),
-        reverse=True,
-    )
-    return ordered[:max_results]
+    return []
 
 
 def _parse_payload_records(
@@ -402,7 +404,7 @@ def _parse_payload_records(
                 if cleaned:
                     records.append({
                         "source": str(item.get("source") or source_label),
-                        "timestamp": str(item.get("updated_at") or item.get("date") or eff_iso),
+                        "timestamp": str(item.get("updated_at") or item.get("date") or ""),
                         "text": cleaned[:900],
                     })
             if records:
@@ -421,9 +423,10 @@ def _parse_payload_records(
                     continue
                 vals = [f"{k}: {str(v).strip()}" for k, v in row.items() if k and str(v or "").strip()]
                 if vals:
+                    dt_val = str(row.get("Date") or row.get("date") or row.get("updated_at") or "").strip()
                     csv_records.append({
                         "source": source_label,
-                        "timestamp": str(row.get("Date") or row.get("date") or row.get("updated_at") or eff_iso),
+                        "timestamp": dt_val,
                         "text": " | ".join(vals)[:900],
                     })
             if csv_records:
@@ -445,7 +448,7 @@ def _parse_payload_records(
                 if len(line) >= 8:
                     html_records.append({
                         "source": source_label,
-                        "timestamp": eff_iso,
+                        "timestamp": "",
                         "text": line[:900],
                     })
 
@@ -457,7 +460,7 @@ def _parse_payload_records(
                     if len(line) >= 12:
                         html_records.append({
                             "source": source_label,
-                            "timestamp": eff_iso,
+                            "timestamp": "",
                             "text": line[:900],
                         })
 
@@ -467,7 +470,7 @@ def _parse_payload_records(
     text_records = [
         {
             "source": source_label,
-            "timestamp": eff_iso,
+            "timestamp": "",
             "text": ln[:900],
         }
         for ln in lines
@@ -490,27 +493,25 @@ def _sport_keresesi_kifejezesek(query: str, sport: str = "", as_of_date: str = "
 
     variants: list[str] = []
     if team_chunks:
-        for t in team_chunks[:3]:
+        for t in team_chunks[:2]:
             t_vars = _normalize_team_variants(t)
             primary = t_vars[0] if t_vars else t
-            alt = t_vars[1] if len(t_vars) > 1 else primary
             variants.append(f"{primary} {sport_kw} results form last 10 matches {season_tag}".strip())
-            variants.append(f"{alt} injury news squad standings {date_tag}".strip())
+            variants.append(f"{primary} injury news squad standings {date_tag}".strip())
     else:
         terms = _extract_query_terms(query)
         subject = " ".join(terms[:4]).strip() or query.strip()
         variants.append(f"{subject} {sport_kw} results form last 10 matches {season_tag}".strip())
-        variants.append(f"{subject} injury news team form {date_tag}".strip())
 
     seen: list[str] = []
     for v in variants:
         v_clean = re.sub(r"\s+", " ", v).strip()
         if v_clean and v_clean not in seen:
             seen.append(v_clean)
-    return seen[:6]
+    return seen[:4]
 
 
-def _bing_ingyenes_kereses(query: str, max_results: int = 7) -> list[dict]:
+def _bing_ingyenes_kereses(query: str, max_results: int = 5) -> list[dict]:
     results: list[dict] = []
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -704,7 +705,7 @@ def _sport_web_kereses(
         if HAS_DDGS:
             try:
                 with DDGS() as ddgs:
-                    for rank, r in enumerate(ddgs.text(sq, max_results=7)):
+                    for rank, r in enumerate(ddgs.text(sq, max_results=5)):
                         url = r.get("href")
                         if url and url not in seen_urls:
                             seen_urls.add(url)
@@ -718,24 +719,25 @@ def _sport_web_kereses(
             except Exception:
                 pass
 
-        for rank, b_item in enumerate(_bing_ingyenes_kereses(sq, max_results=7)):
-            url = b_item["url"]
-            if url and url not in seen_urls:
-                seen_urls.add(url)
-                raw_results.append({
-                    "title": b_item["title"],
-                    "url": url,
-                    "snippet": b_item["snippet"],
-                    "initial_rank": rank + 1,
-                    "query_idx": q_idx,
-                })
+        if len(raw_results) < 6:
+            for rank, b_item in enumerate(_bing_ingyenes_kereses(sq, max_results=5)):
+                url = b_item["url"]
+                if url and url not in seen_urls:
+                    seen_urls.add(url)
+                    raw_results.append({
+                        "title": b_item["title"],
+                        "url": url,
+                        "snippet": b_item["snippet"],
+                        "initial_rank": rank + 1,
+                        "query_idx": q_idx,
+                    })
 
     fetched_data: list[dict] = []
     if raw_results:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
             future_to_item = {
                 executor.submit(_letolt_es_tisztit_html, item["url"]): item
-                for item in raw_results[:12]
+                for item in raw_results[:8]
             }
             for future in concurrent.futures.as_completed(future_to_item):
                 item = future_to_item[future]
@@ -755,7 +757,7 @@ def _sport_web_kereses(
                 signal_score = _domain_signal_score(combined_txt)
                 fetched_data.append({
                     "source": item["title"] or item["url"],
-                    "timestamp": eff_iso,
+                    "timestamp": "",
                     "text": content[:900],
                     "score": bm25_score + (rrf_score * 15.0) + signal_score,
                 })
@@ -771,16 +773,6 @@ def _sport_web_kereses(
         for item in fetched_data[:max_sources]
         if str(item.get("text", "")).strip()
     ]
-
-    if len(results) < max_sources:
-        archive_records = _nyilt_sport_adattar_kereses(
-            query=query,
-            sport=sport,
-            eff_iso=eff_iso,
-            max_sources=max_sources - len(results),
-            as_of_date=eff_date,
-        )
-        results.extend(archive_records)
 
     return _filter_records_by_date_and_query(results, query, max_sources, as_of_date=eff_date)[:max_sources]
 
@@ -815,6 +807,9 @@ def search_structured_web(
 
     for idx, u in enumerate(extra_urls, start=1):
         target_urls.append((u, f"web_feed_{idx}"))
+
+    for idx, u in enumerate(_get_archive_urls(sport=sport), start=1):
+        target_urls.append((u, f"open_sport_archive_{idx}"))
 
     records: list[dict] = []
     for full_url, src_name in target_urls:
