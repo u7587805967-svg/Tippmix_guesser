@@ -528,7 +528,12 @@ def backtest_out_of_sample(
 
         base_h = (h_for / w_sum) if w_sum > 0 else 1.45
         base_a = (a_for / w_sum) if w_sum > 0 else 1.15
-        probs = compute_sport_probabilities(sport=sport, home_strength=base_h, away_strength=base_a, num_options=2 if sport == "Kosárlabda" else 3)
+        probs = compute_sport_probabilities(
+            sport=sport,
+            home_strength=base_h,
+            away_strength=base_a,
+            num_options=2 if sport == "Kosárlabda" else 3,
+        )
         p_home = max(1e-6, min(1.0 - 1e-6, float(probs[0])))
         actual_home = 1.0 if float(row["home_metric"]) > float(row["away_metric"]) else 0.0
         preds.append(p_home)
