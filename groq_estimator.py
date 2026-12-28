@@ -9,6 +9,7 @@ from model import (
     apply_context_numeric_adjustments,
     compute_sport_probabilities,
     compute_team_strengths_from_history,
+    load_recent_matches,
     matrix_handicap_prob,
     matrix_over_under_prob,
     matrix_team_goals_prob,
@@ -59,6 +60,64 @@ def get_groq_client(api_key: str | None = None) -> Groq:
 def normalize_match_context(match_context: dict[str, str] | None) -> dict[str, str]:
     src = match_context or {}
     return {key: str(src.get(key, "") or "").strip() for key in CONTEXT_KEYS}
+
+
+def _format_db_recent_matches(
+    recent_matches: list[dict],
+    home_team: str = "",
+    away_team: str = "",
+) -> list[str]:
+    h_low = home_team.strip().lower()
+    a_low = away_team.strip().lower()
+    lines: list[str] = []
+    for m in recent_matches[:10]:
+        dt = str(m.get("match_date", "") or "").strip()
+        ht = str(m.get("home_team", "") or "").strip()
+        at = str(m.get("away_team", "") or "").strip()
+        hm = m.get("home_metric", "")
+        am = m.get("away_metric", "")
+        form_txt = str(m.get("form_summary", "") or "").strip()
+        side_tag = ""
+        if h_low and h_low in ht.lower():
+            side_tag = " [Hazai csapat]"
+        elif h_low and h_low in at.lower():
+            side_tag = " [Hazai csapat - vendégként]"
+        elif a_low and a_low in ht.lower():
+            side_tag = " [Vendég csapat - hazaiként]"
+        elif a_low and a_low in at.lower():
+            side_tag = " [Vendég csapat]"
+        extra = f" | Forma: {form_txt}" if form_txt else ""
+        lines.append(
+            f"- Dátum: {dt or 'ismeretlen'} | {ht} - {at} | Eredmény/mutató: {hm} - {am}{side_tag}{extra}"
+        )
+    return lines
+
+
+def _format_web_recent_matches(web_records: list[dict]) -> list[str]:
+    lines: list[str] = []
+    for r in web_records[:10]:
+        dt = str(r.get("timestamp", "") or "").strip()
+        src = str(r.get("source", "") or "").strip()
+        txt = str(r.get("text", "") or "").strip()
+        score_match = re.search(
+            r"\b([A-Za-zÁÉÍÓÖŐÚÜŰ0-9 .'-]{2,28}?)\s+(\d{1,3})\s*[-:]\s*(\d{1,3})\s+([A-Za-zÁÉÍÓÖŐÚÜŰ0-9 .'-]{2,28})\b",
+            txt,
+        )
+        if score_match:
+            t1, s1, s2, t2 = (
+                score_match.group(1).strip(),
+                score_match.group(2).strip(),
+                score_match.group(3).strip(),
+                score_match.group(4).strip(),
+            )
+            lines.append(
+                f"- Dátum: {dt or 'forrás szerint'} | Ellenfél/párosítás: {t1} vs {t2} | Eredmény: {s1}-{s2} | Forrás: {src}"
+            )
+        else:
+            lines.append(
+                f"- Dátum: {dt or 'forrás szerint'} | Forrás: {src} | Részlet: {txt[:220]}"
+            )
+    return lines
 
 
 def _detect_market_type(active_texts: list[str]) -> str:
@@ -212,6 +271,11 @@ def _blend_with_llm_estimates(
     mutually_exclusive: bool,
     model_weight: float = 0.65,
     max_llm_shift: float = 0.18,
+    delta_home: float = 0.0,
+    delta_away: float = 0.0,
+    active_texts: list[str] | None = None,
+    home_team: str = "",
+    away_team: str = "",
 ) -> list[float]:
     if not isinstance(raw_llm_pcts, list) or len(raw_llm_pcts) != len(model_probs):
         return normalize_probabilities(model_probs, mutually_exclusive=mutually_exclusive)
@@ -226,13 +290,35 @@ def _blend_with_llm_estimates(
         except Exception:
             return normalize_probabilities(model_probs, mutually_exclusive=mutually_exclusive)
 
+    if mutually_exclusive:
+        llm_sum = sum(llm_probs)
+        if llm_sum > 0:
+            llm_probs = [p / llm_sum for p in llm_probs]
+
     w_model = max(0.0, min(1.0, float(model_weight)))
     w_llm = 1.0 - w_model
     cap = max(0.02, min(0.50, float(max_llm_shift)))
 
+    net_margin_shift = float(delta_home) - float(delta_away)
+    h_low = home_team.strip().lower()
+    a_low = away_team.strip().lower()
+    texts = active_texts or [""] * len(model_probs)
+
     blended: list[float] = []
-    for mp, lp in zip(model_probs, llm_probs):
-        raw_mix = w_model * mp + w_llm * lp
+    for mp, lp, txt in zip(model_probs, llm_probs, texts):
+        low = txt.lower()
+        dir_hint = 0.0
+        if any(k in low for k in ("hazai", "1", "home")) or (h_low and h_low in low):
+            dir_hint = 1.0 if net_margin_shift >= 0 else -1.0
+        elif any(k in low for k in ("vendég", "2", "away")) or (a_low and a_low in low):
+            dir_hint = -1.0 if net_margin_shift >= 0 else 1.0
+
+        adjusted_lp = lp
+        if abs(net_margin_shift) > 1e-6 and dir_hint != 0.0:
+            smooth_nudging = max(-0.06, min(0.06, net_margin_shift * 0.04 * dir_hint))
+            adjusted_lp = max(0.01, min(0.99, lp + smooth_nudging))
+
+        raw_mix = w_model * mp + w_llm * adjusted_lp
         clamped_mix = max(mp - cap, min(mp + cap, raw_mix))
         blended.append(max(0.0, min(1.0, clamped_mix)))
 
@@ -298,36 +384,55 @@ def extract_hybrid_adjustments(
     web_records: list[dict],
     time_ctx: dict[str, str],
     match_context: dict[str, str] | None = None,
+    db_recent_matches: list[dict] | None = None,
+    home_team: str = "",
+    away_team: str = "",
+    mutually_exclusive: bool = False,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
     temperature: float = 0.1,
     has_numeric_context_shift: bool = False,
 ) -> tuple[float, float, str, dict[str, float], list[float] | None]:
     ctx = normalize_match_context(match_context)
+    db_lines = _format_db_recent_matches(
+        db_recent_matches or [],
+        home_team=home_team,
+        away_team=away_team,
+    )
+    web_match_lines = _format_web_recent_matches(web_records)
     web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
     delta_scale = 0.75 if has_numeric_context_shift else 1.0
     max_delta = (0.45 if sport == "Labdarúgás" else 6.0) * delta_scale
     factor_cap = (0.12 if sport == "Labdarúgás" else 1.5) * delta_scale
     safe_temp = max(0.0, min(1.5, float(temperature)))
+    mode_label = "Kölcsönösen kizáró (összegük 100%)" if mutually_exclusive else "Önálló opciók"
 
     prompt = f"""
 Aktuális pontos idő: {time_ctx["iso_local"]} (Dátum: {time_ctx["date_local"]}, Idő: {time_ctx["time_local"]})
 Sportág: {sport}
+Párosítás: {home_team or "Hazai"} vs {away_team or "Vendég"}
+Piaci mód: {mode_label}
 Opciók: {", ".join(active_texts)}
 Alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
 
+Rendszerezett előző 10 meccs adatok (helyi adatbázis - load_recent_matches):
+{chr(10).join(db_lines) if db_lines else "- Nincs releváns helyi adatbázis-bejegyzés."}
+
+Rendszerezett előző 10 meccs / eredmény adatok (webes források - web_records):
+{chr(10).join(web_match_lines) if web_match_lines else "- Nincs külön kinyert webes meccs-sor."}
+
 Kötelezően értékelendő meccs előtti és környezeti tényezők:
-1. Forma és pszichés állapot (különösen az előző 10 meccs eredményei, győzelmi/vereségi/döntetlen széria, gól-/pontteljesítmény, önbizalom, nyomás, kiesés/bajnoki cím/rangadó/tét nélküli meccs): {ctx["forma_es_psziches_allapot"] or "Az internetes forrásokból beolvasott legújabb eredmények és az előző 10 meccs formája alapján értékeld."}
+1. Forma és pszichés állapot (különösen a fenti rendszerezett előző 10 meccs eredményei, győzelmi/vereségi/döntetlen széria, gól-/pontteljesítmény, önbizalom, nyomás, kiesés/bajnoki cím/rangadó/tét nélküli meccs): {ctx["forma_es_psziches_allapot"] or "A fenti rendszerezett előző 10 meccs adatok és a külső források alapján értékeld."}
 2. Naptár, utazás és pihenőidő (meccsek közötti napok, kupaterhelés, utazás, időeltolódás): {ctx["naptar_utazas_pihenoido"] or "Az internetes források alapján értékeld."}
 3. Edzői taktika és rotáció (felállás, letámadás intenzitása, kontra/labdabirtoklás, alapemberek pihentetése): {ctx["edzoi_taktika_rotacio"] or "Az internetes források alapján értékeld."}
 4. Öltözői és klubon belüli háttér (edzőváltás, csapategység/feszültség, átigazolási pletykák, fizetési gondok, szurkolói bojkott): {ctx["oltozoi_es_klub_hatter"] or "Az internetes források alapján értékeld."}
 5. Helyszín, pálya és környezet (hazai pálya/szurkolók, borítás/gyep állapota, magaslati levegő, időjárás): {ctx["helyszin_palya_kornyezet"] or "Az internetes források alapján értékeld."}
 6. Játékvezetői stílus (bírói stáb szigorúsága, lapok gyakorisága, engedékeny testi kontaktus): {ctx["jatekvezetoi_stilus"] or "Az internetes források alapján értékeld."}
 
-Internetről beolvasott élő források (legújabb sporteredmények / előző 10 meccs / nyílt adatforrások / weblapadatok):
+Internetről beolvasott nyers források:
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Használd az internetről beolvasott legújabb sporteredményeket és az előző 10 meccs formáját a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket (legfeljebb ±{round(max_delta, 4)}), add meg opciókként a becsult_szazalek listát (0-100 közötti becslés minden aktív opcióra), és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is.
+Feladat: Használd a rendszerezett előző 10 meccs sorokat és a 6 tényezőt a home_delta és away_delta meghatározásához (legfeljebb ±{round(max_delta, 4)}). A becsult_szazalek értékeit úgy add meg, hogy összhangban legyenek a módosított (alap + delta) hazai/vendég erőmutatókkal ({mode_label}), és adj rövid összefoglalót az előző 10 meccs formájára utalva.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "tenyezo_hatasok": {{
@@ -354,7 +459,7 @@ Válaszolj pontosan ilyen JSON formátumban:
             messages=[
                 {
                     "role": "system",
-                    "content": "Strukturált sportelemző vagy, aki az internetről beolvasott legújabb sporteredményeket és különösen az előző 10 meccs formáját, valamint mind a hat tényezőt figyelembe veszi. Csak JSON-t adj vissza.",
+                    "content": "Strukturált sportelemző vagy, aki a rendszerezett előző 10 meccs adatokat, a módosított erőmutatókat és mind a hat tényezőt következetesen figyelembe veszi. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -456,6 +561,13 @@ def estimate_options_with_ai(
 
     active_texts = [text for _, text in active_items]
     search_parts = [home_team.strip(), away_team.strip()] + active_texts
+    db_recent_matches = load_recent_matches(
+        sport=sport,
+        options=[home_team.strip(), away_team.strip()] + active_texts,
+        days_lookback=90,
+        limit=10,
+        as_of_date=eff_date,
+    )
     web_records = search_structured_web(
         query=" ".join(p for p in search_parts if p).strip(),
         sport=sport,
@@ -473,6 +585,10 @@ def estimate_options_with_ai(
         web_records=web_records,
         time_ctx=time_ctx,
         match_context=norm_ctx,
+        db_recent_matches=db_recent_matches,
+        home_team=home_team,
+        away_team=away_team,
+        mutually_exclusive=mutually_exclusive,
         api_key=api_key,
         model_name=model_name,
         temperature=temperature,
@@ -502,6 +618,11 @@ def estimate_options_with_ai(
         mutually_exclusive=mutually_exclusive,
         model_weight=model_weight,
         max_llm_shift=0.18,
+        delta_home=adj_home - num_home,
+        delta_away=adj_away - num_away,
+        active_texts=active_texts,
+        home_team=home_team,
+        away_team=away_team,
     )
 
     try:
@@ -537,6 +658,7 @@ def estimate_options_with_ai(
         "match_context": norm_ctx,
         "tenyezo_hatasok": combined_factors,
         "live_records_count": len(web_records),
+        "db_recent_matches_count": len(db_recent_matches),
         "history_matches_used": strength_info["matches_used"],
         "home_matches_used": strength_info.get("home_matches_used", 0),
         "away_matches_used": strength_info.get("away_matches_used", 0),
