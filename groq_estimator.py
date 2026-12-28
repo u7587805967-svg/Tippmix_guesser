@@ -1,9 +1,15 @@
 import json
 import os
+import re
 from datetime import datetime, timezone
 import streamlit as st
 from groq import Groq
-from model import compute_sport_probabilities, normalize_probabilities
+from model import (
+    apply_context_numeric_adjustments,
+    compute_sport_probabilities,
+    compute_team_strengths_from_history,
+    normalize_probabilities,
+)
 from web_engine import search_structured_web
 
 
@@ -50,6 +56,27 @@ def normalize_match_context(match_context: dict[str, str] | None) -> dict[str, s
     return {key: str(src.get(key, "") or "").strip() for key in CONTEXT_KEYS}
 
 
+def _detect_market_type(active_texts: list[str]) -> str:
+    joined = " ".join(active_texts).lower()
+    if any(k in joined for k in ("over", "under", "több mint", "kevesebb mint", "gól", "pont")):
+        return "over_under"
+    if any(k in joined for k in ("hendikep", "handicap", "+", "-")):
+        return "handicap"
+    if any(k in joined for k in ("döntetlen", "x", "draw")):
+        return "1x2"
+    return "general"
+
+
+def _parse_threshold(text: str) -> float | None:
+    m = re.search(r"(\d+(?:[.,]\d+)?)", text)
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(",", "."))
+    except Exception:
+        return None
+
+
 def _option_occurrence_probs(
     sport: str,
     active_texts: list[str],
@@ -66,6 +93,7 @@ def _option_occurrence_probs(
         )
         return normalize_probabilities(raw_probs, mutually_exclusive=True)
 
+    market = _detect_market_type(active_texts)
     if sport == "Labdarúgás":
         base_1x2 = compute_sport_probabilities(
             sport="Labdarúgás",
@@ -74,7 +102,7 @@ def _option_occurrence_probs(
             num_options=3,
         )
         p_h, p_d, p_v = base_1x2[0], base_1x2[1], base_1x2[2]
-    else:
+    elif sport == "Kosárlabda":
         base_2w = compute_sport_probabilities(
             sport="Kosárlabda",
             home_strength=adj_home,
@@ -82,19 +110,52 @@ def _option_occurrence_probs(
             num_options=2,
         )
         p_h, p_d, p_v = base_2w[0], 0.0, base_2w[1]
+    else:
+        base_2w = compute_sport_probabilities(
+            sport=sport,
+            home_strength=adj_home,
+            away_strength=adj_away,
+            num_options=2,
+        )
+        p_h, p_d, p_v = base_2w[0], 0.0, base_2w[1]
 
     out: list[float] = []
+    total_expected = adj_home + adj_away
+    margin_diff = adj_home - adj_away
+
     for idx, txt in enumerate(active_texts):
         low = txt.lower()
-        if any(k in low for k in ("döntetlen", "x", "draw")):
-            p = p_d if sport == "Labdarúgás" else 0.15
-        elif any(k in low for k in ("hazai", "1", "home", "nyer")):
-            p = p_h
-        elif any(k in low for k in ("vendég", "2", "away")):
-            p = p_v
+        if market == "over_under":
+            line = _parse_threshold(low)
+            if line is None:
+                line = 2.5 if sport == "Labdarúgás" else 215.0
+            scale = 0.85 if sport == "Labdarúgás" else 14.0
+            p_over = 1.0 / (1.0 + (2.718281828 ** (-(total_expected - line) / max(0.1, scale))))
+            if any(k in low for k in ("under", "kevesebb", "alatt")):
+                p = 1.0 - p_over
+            else:
+                p = p_over
+        elif market == "handicap":
+            line = _parse_threshold(low) or 0.0
+            if "-" in low:
+                line = -abs(line)
+            scale = 1.1 if sport == "Labdarúgás" else 10.0
+            if any(k in low for k in ("vendég", "2", "away")):
+                eff_margin = (-margin_diff) + line
+            else:
+                eff_margin = margin_diff + line
+            p = 1.0 / (1.0 + (2.718281828 ** (-eff_margin / max(0.1, scale))))
         else:
-            p = p_h if idx == 0 else (p_v if idx == 1 else max(0.05, min(0.95, 0.5 + (adj_home - adj_away) * 0.1)))
+            if any(k in low for k in ("döntetlen", "x", "draw")):
+                p = p_d if sport == "Labdarúgás" else 0.0
+            elif any(k in low for k in ("hazai", "1", "home", "nyer")):
+                p = p_h
+            elif any(k in low for k in ("vendég", "2", "away")):
+                p = p_v
+            else:
+                p = p_h if idx == 0 else (p_v if idx == 1 else max(0.05, min(0.95, 0.5 + margin_diff * 0.08)))
         out.append(max(0.0, min(1.0, float(p))))
+
     return normalize_probabilities(out, mutually_exclusive=False)
 
 
@@ -108,9 +169,13 @@ def extract_hybrid_adjustments(
     match_context: dict[str, str] | None = None,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
+    temperature: float = 0.1,
 ) -> tuple[float, float, str, dict[str, float]]:
     ctx = normalize_match_context(match_context)
     web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
+    max_delta = 0.45 if sport == "Labdarúgás" else 6.0
+    factor_cap = 0.12 if sport == "Labdarúgás" else 1.5
+    safe_temp = max(0.0, min(1.5, float(temperature)))
 
     prompt = f"""
 Aktuális pontos idő: {time_ctx["iso_local"]} (Dátum: {time_ctx["date_local"]}, Idő: {time_ctx["time_local"]})
@@ -129,7 +194,7 @@ Kötelezően értékelendő meccs előtti és környezeti tényezők:
 Internetről beolvasott élő források (legújabb sporteredmények / előző 10 meccs / nyílt adatforrások / weblapadatok):
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Használd az internetről beolvasott legújabb sporteredményeket és az előző 10 meccs formáját a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket, és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is. Ne találj ki valószínűségeket.
+Feladat: Használd az internetről beolvasott legújabb sporteredményeket és az előző 10 meccs formáját a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket (legfeljebb ±{max_delta}), és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is. Ne találj ki valószínűségeket.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "tenyezo_hatasok": {{
@@ -149,7 +214,7 @@ Válaszolj pontosan ilyen JSON formátumban:
         client = get_groq_client(api_key=api_key)
         resp = client.chat.completions.create(
             model=model_name,
-            temperature=0.1,
+            temperature=safe_temp,
             max_tokens=600,
             response_format={"type": "json_object"},
             messages=[
@@ -166,26 +231,27 @@ Válaszolj pontosan ilyen JSON formátumban:
         for key in CONTEXT_KEYS:
             val = raw_factors.get(key, 0.0)
             try:
-                fval = max(-1.5, min(1.5, float(val or 0.0)))
+                fval = max(-factor_cap, min(factor_cap, float(val or 0.0)))
             except Exception:
                 fval = 0.0
             factor_impacts[key] = round(fval, 4)
 
         net_from_factors = sum(factor_impacts.values())
         if "home_delta" in data and data.get("home_delta") is not None:
-            h_delta = max(-2.5, min(2.5, float(data.get("home_delta") or 0.0)))
+            h_delta = max(-max_delta, min(max_delta, float(data.get("home_delta") or 0.0)))
         else:
-            h_delta = max(-2.5, min(2.5, net_from_factors * 0.6))
+            h_delta = max(-max_delta, min(max_delta, net_from_factors * 0.6))
 
         if "away_delta" in data and data.get("away_delta") is not None:
-            a_delta = max(-2.5, min(2.5, float(data.get("away_delta") or 0.0)))
+            a_delta = max(-max_delta, min(max_delta, float(data.get("away_delta") or 0.0)))
         else:
-            a_delta = max(-2.5, min(2.5, -net_from_factors * 0.4))
+            a_delta = max(-max_delta, min(max_delta, -net_from_factors * 0.4))
 
+        min_floor = 0.20 if sport == "Labdarúgás" else 20.0
         summary = str(data.get("elemzes", "")).strip() or "Modellalapú becslés az elérhető adatok alapján."
         return (
-            round(base_home_metric + h_delta, 4),
-            round(base_away_metric + a_delta, 4),
+            max(min_floor, round(base_home_metric + h_delta, 4)),
+            max(min_floor, round(base_away_metric + a_delta, 4)),
             summary,
             factor_impacts,
         )
@@ -202,33 +268,58 @@ Válaszolj pontosan ilyen JSON formátumban:
 def estimate_options_with_ai(
     sport: str,
     options: list[str],
-    home_metric: float,
-    away_metric: float,
+    home_metric: float | None = None,
+    away_metric: float | None = None,
     mutually_exclusive: bool = False,
     match_context: dict[str, str] | None = None,
+    home_team: str = "",
+    away_team: str = "",
+    as_of_date: str | None = None,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
+    temperature: float = 0.1,
     feed_urls: list[str] | None = None,
 ) -> tuple[list[float | None], str, dict[str, object]]:
     time_ctx = get_current_time_context()
+    eff_date = as_of_date or time_ctx["date_local"]
     norm_ctx = normalize_match_context(match_context)
     active_items = [(idx, opt.strip()) for idx, opt in enumerate(options[:6]) if opt.strip()]
     result: list[float | None] = [None] * 6
 
+    strength_info = compute_team_strengths_from_history(
+        sport=sport,
+        home_team=home_team,
+        away_team=away_team,
+        as_of_date=eff_date,
+    )
+    resolved_home = float(home_metric) if home_metric is not None else float(strength_info["home_metric"])
+    resolved_away = float(away_metric) if away_metric is not None else float(strength_info["away_metric"])
+
+    num_home, num_away, numeric_ctx_deltas = apply_context_numeric_adjustments(
+        sport=sport,
+        home_metric=resolved_home,
+        away_metric=resolved_away,
+        match_context=norm_ctx,
+    )
+
     if not active_items:
         return result, "Nem adtál meg kitöltött opciót.", {
-            "adj_home": home_metric,
-            "adj_away": away_metric,
+            "base_home": resolved_home,
+            "base_away": resolved_away,
+            "adj_home": num_home,
+            "adj_away": num_away,
             "checked_at": time_ctx["iso_local"],
             "match_context": norm_ctx,
-            "tenyezo_hatasok": {key: 0.0 for key in CONTEXT_KEYS},
+            "tenyezo_hatasok": numeric_ctx_deltas,
+            "history_matches_used": strength_info["matches_used"],
         }
 
     active_texts = [text for _, text in active_items]
+    search_parts = [home_team.strip(), away_team.strip()] + active_texts
     web_records = search_structured_web(
-        query=" ".join(active_texts).strip(),
+        query=" ".join(p for p in search_parts if p).strip(),
         sport=sport,
-        as_of_date=time_ctx["date_local"],
+        as_of_date=eff_date,
         as_of_iso=time_ctx["iso_local"],
         max_results=10,
         feed_urls=feed_urls,
@@ -237,13 +328,14 @@ def estimate_options_with_ai(
     adj_home, adj_away, summary, factor_impacts = extract_hybrid_adjustments(
         sport=sport,
         active_texts=active_texts,
-        base_home_metric=home_metric,
-        base_away_metric=away_metric,
+        base_home_metric=num_home,
+        base_away_metric=num_away,
         web_records=web_records,
         time_ctx=time_ctx,
         match_context=norm_ctx,
         api_key=api_key,
         model_name=model_name,
+        temperature=temperature,
     )
 
     final_probs = _option_occurrence_probs(
@@ -257,11 +349,19 @@ def estimate_options_with_ai(
     for pos, (orig_idx, _) in enumerate(active_items):
         result[orig_idx] = round(final_probs[pos] * 100.0, 1)
 
+    combined_factors = {
+        k: round(numeric_ctx_deltas.get(k, 0.0) + factor_impacts.get(k, 0.0), 4)
+        for k in CONTEXT_KEYS
+    }
+
     return result, summary, {
+        "base_home": resolved_home,
+        "base_away": resolved_away,
         "adj_home": adj_home,
         "adj_away": adj_away,
         "checked_at": time_ctx["iso_local"],
         "match_context": norm_ctx,
-        "tenyezo_hatasok": factor_impacts,
+        "tenyezo_hatasok": combined_factors,
         "live_records_count": len(web_records),
+        "history_matches_used": strength_info["matches_used"],
     }
