@@ -1,4 +1,7 @@
 streamlit
-pandas
-numpy
 groq
+beautifulsoup4
+httpx
+rank-bm25
+duckduckgo-search
+trafilatura
