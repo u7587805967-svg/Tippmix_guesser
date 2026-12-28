@@ -5,3 +5,5 @@ httpx
 rank-bm25
 duckduckgo-search
 trafilatura
+numpy
+pandas
