@@ -537,6 +537,13 @@ def estimate_options_with_ai(
     resolved_home = float(home_metric) if home_metric is not None else float(strength_info["home_metric"])
     resolved_away = float(away_metric) if away_metric is not None else float(strength_info["away_metric"])
 
+    missing_both_teams = not home_team.strip() and not away_team.strip()
+    missing_team_note = (
+        " Megjegyzés: nem adtál meg hazai és vendég csapatot, ezért a becslés általános/alapértelmezett mutatókra épül, nem tényleges csapatadatokra."
+        if missing_both_teams
+        else ""
+    )
+
     num_home, num_away, numeric_ctx_deltas = apply_context_numeric_adjustments(
         sport=sport,
         home_metric=resolved_home,
@@ -546,7 +553,7 @@ def estimate_options_with_ai(
     has_num_shift = any(abs(v) > 1e-9 for v in numeric_ctx_deltas.values())
 
     if not active_items:
-        return result, "Nem adtál meg kitöltött opciót.", {
+        return result, f"Nem adtál meg kitöltött opciót.{missing_team_note}", {
             "base_home": resolved_home,
             "base_away": resolved_away,
             "adj_home": num_home,
@@ -557,6 +564,7 @@ def estimate_options_with_ai(
             "history_matches_used": strength_info["matches_used"],
             "home_matches_used": strength_info.get("home_matches_used", 0),
             "away_matches_used": strength_info.get("away_matches_used", 0),
+            "missing_both_teams": missing_both_teams,
         }
 
     active_texts = [text for _, text in active_items]
@@ -641,6 +649,9 @@ def estimate_options_with_ai(
     except Exception:
         pass
 
+    if missing_team_note and missing_team_note.strip() not in summary:
+        summary = f"{summary.rstrip()}{missing_team_note}".strip()
+
     for pos, (orig_idx, _) in enumerate(active_items):
         result[orig_idx] = round(final_probs[pos] * 100.0, 1)
 
@@ -663,4 +674,5 @@ def estimate_options_with_ai(
         "home_matches_used": strength_info.get("home_matches_used", 0),
         "away_matches_used": strength_info.get("away_matches_used", 0),
         "model_weight": model_weight,
+        "missing_both_teams": missing_both_teams,
     }
