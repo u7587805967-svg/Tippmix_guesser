@@ -57,10 +57,12 @@ def compute_sport_probabilities(
     home_strength: float,
     away_strength: float,
     num_options: int,
-    rho: float = -0.10,
+    rho: float | None = None,
 ) -> list[float]:
     if sport in ("Labdarúgás", "Jégkorong", "Kézilabda"):
-        base = match_1x2_dixon_coles(home_strength, away_strength, rho=rho)
+        default_rho = {"Labdarúgás": -0.10, "Jégkorong": -0.06, "Kézilabda": -0.04}.get(sport, -0.08)
+        eff_rho = default_rho if rho is None else rho
+        base = match_1x2_dixon_coles(home_strength, away_strength, rho=eff_rho)
         ordered = [base["H"], base["D"], base["V"]]
     elif sport in ("Kosárlabda", "Tenisz", "E-sport"):
         scale = 12.0 if sport == "Kosárlabda" else (0.25 if sport == "Tenisz" else 15.0)
@@ -186,20 +188,23 @@ def load_recent_matches(
     options: list[str],
     days_lookback: int = 90,
     limit: int = 10,
+    as_of_date: str | None = None,
     db_path: Path = DB_PATH,
 ) -> list[dict]:
     init_db(db_path)
-    cutoff = (datetime.utcnow() - timedelta(days=days_lookback)).strftime("%Y-%m-%d")
+    ref_dt = datetime.fromisoformat(as_of_date[:10]) if as_of_date else datetime.utcnow()
+    cutoff = (ref_dt - timedelta(days=days_lookback)).strftime("%Y-%m-%d")
+    upper_bound = ref_dt.strftime("%Y-%m-%d")
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             """
             SELECT * FROM matches
-            WHERE sport = ? AND match_date >= ?
+            WHERE sport = ? AND match_date >= ? AND match_date <= ?
             ORDER BY match_date DESC, id DESC
             LIMIT ?
             """,
-            (sport, cutoff, limit * 5),
+            (sport, cutoff, upper_bound, limit * 5),
         ).fetchall()
 
     tokens = {
@@ -218,6 +223,184 @@ def load_recent_matches(
     scored.sort(key=lambda item: (item[0], item[1]["match_date"]), reverse=True)
     matched = [d for s, d in scored if s > 0][:limit]
     return matched if matched else [dict(r) for r in rows[:limit]]
+
+
+def compute_team_strengths_from_history(
+    sport: str,
+    home_team: str = "",
+    away_team: str = "",
+    days_lookback: int = 180,
+    as_of_date: str | None = None,
+    half_life_days: float = 45.0,
+    home_advantage: float | None = None,
+    db_path: Path = DB_PATH,
+) -> dict[str, object]:
+    init_db(db_path)
+    ref_dt = datetime.fromisoformat(as_of_date[:10]) if as_of_date else datetime.utcnow()
+    cutoff = (ref_dt - timedelta(days=days_lookback)).strftime("%Y-%m-%d")
+    upper_bound = ref_dt.strftime("%Y-%m-%d")
+
+    default_home_metric = 1.45 if sport == "Labdarúgás" else 110.0
+    default_away_metric = 1.15 if sport == "Labdarúgás" else 107.0
+    default_ha = 0.12 if sport == "Labdarúgás" else 2.5
+    ha = default_ha if home_advantage is None else float(home_advantage)
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT * FROM matches
+            WHERE sport = ? AND match_date >= ? AND match_date <= ?
+            ORDER BY match_date ASC, id ASC
+            """,
+            (sport, cutoff, upper_bound),
+        ).fetchall()
+
+    if not rows:
+        return {
+            "home_metric": default_home_metric,
+            "away_metric": default_away_metric,
+            "matches_used": 0,
+            "team_ratings": {},
+        }
+
+    weighted_home_for = 0.0
+    weighted_home_against = 0.0
+    weighted_away_for = 0.0
+    weighted_away_against = 0.0
+    w_h_sum = 0.0
+    w_a_sum = 0.0
+
+    team_attack_w: dict[str, float] = {}
+    team_attack_val: dict[str, float] = {}
+    team_defense_w: dict[str, float] = {}
+    team_defense_val: dict[str, float] = {}
+    elo_ratings: dict[str, float] = {}
+
+    for r in rows:
+        d = dict(r)
+        try:
+            m_dt = datetime.fromisoformat(str(d["match_date"])[:10])
+            age_days = max(0.0, (ref_dt - m_dt).days)
+        except Exception:
+            age_days = 30.0
+        weight = math.exp(-math.log(2.0) * age_days / max(1.0, half_life_days))
+
+        h_team = str(d["home_team"]).strip()
+        a_team = str(d["away_team"]).strip()
+        h_val = float(d["home_metric"])
+        a_val = float(d["away_metric"])
+
+        weighted_home_for += weight * h_val
+        weighted_home_against += weight * a_val
+        w_h_sum += weight
+
+        weighted_away_for += weight * a_val
+        weighted_away_against += weight * h_val
+        w_a_sum += weight
+
+        if h_team:
+            team_attack_w[h_team] = team_attack_w.get(h_team, 0.0) + weight
+            team_attack_val[h_team] = team_attack_val.get(h_team, 0.0) + weight * h_val
+            team_defense_w[h_team] = team_defense_w.get(h_team, 0.0) + weight
+            team_defense_val[h_team] = team_defense_val.get(h_team, 0.0) + weight * a_val
+
+        if a_team:
+            team_attack_w[a_team] = team_attack_w.get(a_team, 0.0) + weight
+            team_attack_val[a_team] = team_attack_val.get(a_team, 0.0) + weight * a_val
+            team_defense_w[a_team] = team_defense_w.get(a_team, 0.0) + weight
+            team_defense_val[a_team] = team_defense_val.get(a_team, 0.0) + weight * h_val
+
+        if h_team and a_team:
+            eh = elo_ratings.get(h_team, 1500.0)
+            ea = elo_ratings.get(a_team, 1500.0)
+            exp_h = 1.0 / (1.0 + 10.0 ** ((ea - (eh + 60.0)) / 400.0))
+            if h_val > a_val:
+                act_h = 1.0
+            elif h_val < a_val:
+                act_h = 0.0
+            else:
+                act_h = 0.5
+            k_factor = 24.0 * weight
+            elo_ratings[h_team] = eh + k_factor * (act_h - exp_h)
+            elo_ratings[a_team] = ea + k_factor * ((1.0 - act_h) - (1.0 - exp_h))
+
+    avg_h = (weighted_home_for / w_h_sum) if w_h_sum > 0 else default_home_metric
+    avg_a = (weighted_away_for / w_a_sum) if w_a_sum > 0 else default_away_metric
+
+    h_key = home_team.strip()
+    a_key = away_team.strip()
+
+    if h_key and h_key in team_attack_w and team_attack_w[h_key] > 0:
+        h_att = team_attack_val[h_key] / team_attack_w[h_key]
+        h_def = team_defense_val[h_key] / team_defense_w[h_key]
+    else:
+        h_att = avg_h
+        h_def = avg_a
+
+    if a_key and a_key in team_attack_w and team_attack_w[a_key] > 0:
+        a_att = team_attack_val[a_key] / team_attack_w[a_key]
+        a_def = team_defense_val[a_key] / team_defense_w[a_key]
+    else:
+        a_att = avg_a
+        a_def = avg_h
+
+    if sport == "Labdarúgás":
+        league_avg = max(0.2, (avg_h + avg_a) / 2.0)
+        home_metric = max(0.25, (h_att * (a_def / league_avg)) + ha)
+        away_metric = max(0.20, a_att * (h_def / league_avg))
+    else:
+        league_avg = max(10.0, (avg_h + avg_a) / 2.0)
+        home_metric = max(20.0, (h_att * (a_def / league_avg)) + ha)
+        away_metric = max(20.0, a_att * (h_def / league_avg))
+
+    return {
+        "home_metric": round(home_metric, 3),
+        "away_metric": round(away_metric, 3),
+        "matches_used": len(rows),
+        "team_ratings": {k: round(v, 1) for k, v in elo_ratings.items()},
+    }
+
+
+def apply_context_numeric_adjustments(
+    sport: str,
+    home_metric: float,
+    away_metric: float,
+    match_context: dict[str, str] | None = None,
+) -> tuple[float, float, dict[str, float]]:
+    ctx = match_context or {}
+    scale = 0.08 if sport == "Labdarúgás" else 1.5
+    max_shift = 0.45 if sport == "Labdarúgás" else 8.0
+    min_val = 0.20 if sport == "Labdarúgás" else 20.0
+
+    h_shift = 0.0
+    a_shift = 0.0
+    breakdown: dict[str, float] = {}
+
+    for key, text in ctx.items():
+        low = str(text or "").lower()
+        if not low.strip():
+            breakdown[key] = 0.0
+            continue
+        delta = 0.0
+        if any(w in low for w in ("sérülés", "eltiltás", "hiányzik", "injury", "out", "b2b", "back-to-back", "fáradt", "utazás")):
+            if any(w in low for w in ("hazai", "home")):
+                delta -= scale
+            if any(w in low for w in ("vendég", "away")):
+                delta += scale
+        if any(w in low for w in ("friss", "pihent", "rest", "hazai pálya", "home court")):
+            if any(w in low for w in ("hazai", "home")):
+                delta += scale * 0.75
+            if any(w in low for w in ("vendég", "away")):
+                delta -= scale * 0.75
+        delta = max(-max_shift, min(max_shift, delta))
+        breakdown[key] = round(delta, 4)
+        h_shift += delta
+        a_shift -= delta * 0.6
+
+    adj_h = max(min_val, round(float(home_metric) + max(-max_shift, min(max_shift, h_shift)), 3))
+    adj_a = max(min_val, round(float(away_metric) + max(-max_shift, min(max_shift, a_shift)), 3))
+    return adj_h, adj_a, breakdown
 
 
 def log_tip(record: dict, db_path: Path = DB_PATH) -> None:
@@ -260,20 +443,43 @@ def load_logs(db_path: Path = DB_PATH) -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM bets ORDER BY id DESC", conn)
 
 
-def compute_accuracy_metrics(df_logs: pd.DataFrame) -> dict[str, float | int | None]:
+def compute_accuracy_metrics(df_logs: pd.DataFrame, bins: int = 5) -> dict[str, object]:
     if df_logs.empty:
-        return {"count": 0, "settled_count": 0, "brier_score": None, "log_loss": None, "avg_clv": None}
+        return {
+            "count": 0,
+            "settled_count": 0,
+            "brier_score": None,
+            "log_loss": None,
+            "avg_clv": None,
+            "calibration": [],
+        }
 
     settled = df_logs.dropna(subset=["prob", "eredmeny"]).copy()
     settled = settled[settled["eredmeny"].isin([0, 1])]
     brier: float | None = None
     logloss: float | None = None
+    calibration: list[dict[str, float | int]] = []
 
     if not settled.empty:
-        p = np.clip(settled["prob"].astype(float).to_numpy(), 1e-6, 1.0 - 1e-6)
+        raw_p = settled["prob"].astype(float).to_numpy()
+        p_norm = np.where(raw_p > 1.0, raw_p / 100.0, raw_p)
+        p = np.clip(p_norm, 1e-6, 1.0 - 1e-6)
         y = settled["eredmeny"].astype(float).to_numpy()
         brier = round(float(np.mean((p - y) ** 2)), 4)
         logloss = round(float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p))), 4)
+
+        edges = np.linspace(0.0, 1.0, bins + 1)
+        for i in range(bins):
+            lo, hi = edges[i], edges[i + 1]
+            mask = (p >= lo) & (p <= hi if i == bins - 1 else p < hi)
+            if np.any(mask):
+                calibration.append({
+                    "bin_low": round(float(lo), 2),
+                    "bin_high": round(float(hi), 2),
+                    "count": int(np.sum(mask)),
+                    "avg_pred": round(float(np.mean(p[mask])), 4),
+                    "actual_rate": round(float(np.mean(y[mask])), 4),
+                })
 
     clv_series = df_logs["clv"].dropna().astype(float)
     avg_clv = round(float(clv_series.mean()), 4) if not clv_series.empty else None
@@ -284,4 +490,62 @@ def compute_accuracy_metrics(df_logs: pd.DataFrame) -> dict[str, float | int | N
         "brier_score": brier,
         "log_loss": logloss,
         "avg_clv": avg_clv,
+        "calibration": calibration,
+    }
+
+
+def backtest_out_of_sample(
+    df_matches: pd.DataFrame,
+    sport: str,
+    half_life_days: float = 45.0,
+) -> dict[str, object]:
+    if df_matches.empty or len(df_matches) < 2:
+        return {"evaluated": 0, "brier_score": None, "log_loss": None, "hit_rate": None}
+
+    ordered = df_matches.sort_values(by=["match_date", "id"] if "id" in df_matches.columns else ["match_date"]).reset_index(drop=True)
+    preds: list[float] = []
+    actuals: list[float] = []
+
+    for idx in range(1, len(ordered)):
+        row = ordered.iloc[idx]
+        as_of = str(row["match_date"])
+        past_slice = ordered.iloc[:idx]
+        if past_slice.empty:
+            continue
+
+        ref_dt = datetime.fromisoformat(as_of[:10])
+        h_for = a_for = w_sum = 0.0
+        for _, pr in past_slice.iterrows():
+            try:
+                p_dt = datetime.fromisoformat(str(pr["match_date"])[:10])
+                age = max(0.0, (ref_dt - p_dt).days)
+            except Exception:
+                age = 30.0
+            w = math.exp(-math.log(2.0) * age / max(1.0, half_life_days))
+            h_for += w * float(pr["home_metric"])
+            a_for += w * float(pr["away_metric"])
+            w_sum += w
+
+        base_h = (h_for / w_sum) if w_sum > 0 else 1.45
+        base_a = (a_for / w_sum) if w_sum > 0 else 1.15
+        probs = compute_sport_probabilities(sport=sport, home_strength=base_h, away_strength=base_a, num_options=2 if sport == "Kosárlabda" else 3)
+        p_home = max(1e-6, min(1.0 - 1e-6, float(probs[0])))
+        actual_home = 1.0 if float(row["home_metric"]) > float(row["away_metric"]) else 0.0
+        preds.append(p_home)
+        actuals.append(actual_home)
+
+    if not preds:
+        return {"evaluated": 0, "brier_score": None, "log_loss": None, "hit_rate": None}
+
+    p_arr = np.array(preds, dtype=float)
+    y_arr = np.array(actuals, dtype=float)
+    brier = round(float(np.mean((p_arr - y_arr) ** 2)), 4)
+    logloss = round(float(-np.mean(y_arr * np.log(p_arr) + (1.0 - y_arr) * np.log(1.0 - p_arr))), 4)
+    hit_rate = round(float(np.mean((p_arr >= 0.5) == (y_arr >= 0.5))), 4)
+
+    return {
+        "evaluated": len(preds),
+        "brier_score": brier,
+        "log_loss": logloss,
+        "hit_rate": hit_rate,
     }
