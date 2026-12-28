@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from model import (
     compute_sport_probabilities,
     compute_team_strengths_from_history,
     normalize_probabilities,
+    poisson_pmf,
 )
 from web_engine import search_structured_web
 
@@ -58,7 +60,7 @@ def normalize_match_context(match_context: dict[str, str] | None) -> dict[str, s
 
 def _detect_market_type(active_texts: list[str]) -> str:
     joined = " ".join(active_texts).lower()
-    if any(k in joined for k in ("over", "under", "több mint", "kevesebb mint", "gól", "pont")):
+    if any(k in joined for k in ("over", "under", "több mint", "kevesebb mint", "gól", "gol", "pont")):
         return "over_under"
     if any(k in joined for k in ("hendikep", "handicap", "+", "-")):
         return "handicap"
@@ -77,12 +79,20 @@ def _parse_threshold(text: str) -> float | None:
         return None
 
 
+def _poisson_at_least(k_threshold: float, lam: float) -> float:
+    k_int = max(1, int(math.ceil(k_threshold - 1e-9)))
+    le_prob = sum(poisson_pmf(i, lam) for i in range(k_int))
+    return max(0.0, min(1.0, 1.0 - le_prob))
+
+
 def _option_occurrence_probs(
     sport: str,
     active_texts: list[str],
     adj_home: float,
     adj_away: float,
     mutually_exclusive: bool,
+    home_team: str = "",
+    away_team: str = "",
 ) -> list[float]:
     if mutually_exclusive:
         raw_probs = compute_sport_probabilities(
@@ -102,14 +112,6 @@ def _option_occurrence_probs(
             num_options=3,
         )
         p_h, p_d, p_v = base_1x2[0], base_1x2[1], base_1x2[2]
-    elif sport == "Kosárlabda":
-        base_2w = compute_sport_probabilities(
-            sport="Kosárlabda",
-            home_strength=adj_home,
-            away_strength=adj_away,
-            num_options=2,
-        )
-        p_h, p_d, p_v = base_2w[0], 0.0, base_2w[1]
     else:
         base_2w = compute_sport_probabilities(
             sport=sport,
@@ -122,15 +124,32 @@ def _option_occurrence_probs(
     out: list[float] = []
     total_expected = adj_home + adj_away
     margin_diff = adj_home - adj_away
+    h_low = home_team.strip().lower()
+    a_low = away_team.strip().lower()
 
     for idx, txt in enumerate(active_texts):
         low = txt.lower()
-        if market == "over_under":
+        has_team_goal = any(k in low for k in ("gól", "gol", "lő", "lo", "szerez", "score")) and (
+            any(k in low for k in ("hazai", "vendég", "vendeg", "home", "away"))
+            or (h_low and h_low in low)
+            or (a_low and a_low in low)
+        )
+        if has_team_goal and sport == "Labdarúgás":
+            line = _parse_threshold(low) or 1.0
+            if any(k in low for k in ("vendég", "vendeg", "away")) or (a_low and a_low in low and not (h_low and h_low in low)):
+                lam = adj_away
+            else:
+                lam = adj_home
+            if any(k in low for k in ("kevesebb", "alatt", "under", "nem lő", "nem lo")):
+                p = 1.0 - _poisson_at_least(line, lam)
+            else:
+                p = _poisson_at_least(line, lam)
+        elif market == "over_under":
             line = _parse_threshold(low)
             if line is None:
                 line = 2.5 if sport == "Labdarúgás" else 215.0
             scale = 0.85 if sport == "Labdarúgás" else 14.0
-            p_over = 1.0 / (1.0 + (2.718281828 ** (-(total_expected - line) / max(0.1, scale))))
+            p_over = 1.0 / (1.0 + math.exp(-(total_expected - line) / max(0.1, scale)))
             if any(k in low for k in ("under", "kevesebb", "alatt")):
                 p = 1.0 - p_over
             else:
@@ -140,23 +159,99 @@ def _option_occurrence_probs(
             if "-" in low:
                 line = -abs(line)
             scale = 1.1 if sport == "Labdarúgás" else 10.0
-            if any(k in low for k in ("vendég", "2", "away")):
+            if any(k in low for k in ("vendég", "2", "away")) or (a_low and a_low in low):
                 eff_margin = (-margin_diff) + line
             else:
                 eff_margin = margin_diff + line
-            p = 1.0 / (1.0 + (2.718281828 ** (-eff_margin / max(0.1, scale))))
+            p = 1.0 / (1.0 + math.exp(-eff_margin / max(0.1, scale)))
         else:
             if any(k in low for k in ("döntetlen", "x", "draw")):
                 p = p_d if sport == "Labdarúgás" else 0.0
-            elif any(k in low for k in ("hazai", "1", "home", "nyer")):
+            elif any(k in low for k in ("hazai", "1", "home", "nyer")) or (h_low and h_low in low):
                 p = p_h
-            elif any(k in low for k in ("vendég", "2", "away")):
+            elif any(k in low for k in ("vendég", "2", "away")) or (a_low and a_low in low):
                 p = p_v
             else:
                 p = p_h if idx == 0 else (p_v if idx == 1 else max(0.05, min(0.95, 0.5 + margin_diff * 0.08)))
         out.append(max(0.0, min(1.0, float(p))))
 
     return normalize_probabilities(out, mutually_exclusive=False)
+
+
+def _blend_with_llm_estimates(
+    model_probs: list[float],
+    raw_llm_pcts: object,
+    mutually_exclusive: bool,
+    model_weight: float = 0.65,
+) -> list[float]:
+    if not isinstance(raw_llm_pcts, list) or len(raw_llm_pcts) != len(model_probs):
+        return model_probs
+
+    llm_probs: list[float] = []
+    for item in raw_llm_pcts:
+        try:
+            val = float(item)
+            if val > 1.0:
+                val = val / 100.0
+            llm_probs.append(max(0.01, min(0.99, val)))
+        except Exception:
+            return model_probs
+
+    w_model = max(0.0, min(1.0, float(model_weight)))
+    w_llm = 1.0 - w_model
+    blended = [w_model * mp + w_llm * lp for mp, lp in zip(model_probs, llm_probs)]
+    return normalize_probabilities(blended, mutually_exclusive=mutually_exclusive)
+
+
+def _align_summary_with_probabilities(
+    client: Groq,
+    model_name: str,
+    temperature: float,
+    sport: str,
+    active_texts: list[str],
+    final_probs: list[float],
+    initial_summary: str,
+    adj_home: float,
+    adj_away: float,
+) -> str:
+    prob_lines = [
+        f"- {opt}: {round(p * 100.0, 1)} %"
+        for opt, p in zip(active_texts, final_probs)
+    ]
+    prompt = f"""
+Sportág: {sport}
+Módosított alapmutatók: hazai={adj_home}, vendég={adj_away}
+Kiszámolt végleges valószínűségek:
+{chr(10).join(prob_lines)}
+
+Eredeti elemzés:
+{initial_summary}
+
+Feladat: Írd át vagy finomítsd úgy az elemzést (1-3 mondatban, magyarul), hogy teljes összhangban legyen a fenti végleges százalékokkal, és utaljon az előző 10 meccs formájára is. Ne írjon ellentmondó következtetést a százalékokhoz képest.
+Válaszolj pontosan ilyen JSON formátumban:
+{{
+  "elemzes": "összehangolt rövid összefoglaló"
+}}
+"""
+    try:
+        resp = client.chat.completions.create(
+            model=model_name,
+            temperature=max(0.0, min(1.0, float(temperature))),
+            max_tokens=300,
+            response_format={"type": "json_object"},
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Olyan sportelemző vagy, aki az elemzés szövegét szigorúan összhangban tartja a kiszámolt százalékos valószínűségekkel. Csak JSON-t adj vissza.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+        )
+        data = json.loads(resp.choices[0].message.content or "{}")
+        aligned = str(data.get("elemzes", "")).strip()
+        return aligned or initial_summary
+    except Exception:
+        return initial_summary
 
 
 def extract_hybrid_adjustments(
@@ -170,7 +265,7 @@ def extract_hybrid_adjustments(
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
     temperature: float = 0.1,
-) -> tuple[float, float, str, dict[str, float]]:
+) -> tuple[float, float, str, dict[str, float], list[float] | None]:
     ctx = normalize_match_context(match_context)
     web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
     max_delta = 0.45 if sport == "Labdarúgás" else 6.0
@@ -194,7 +289,7 @@ Kötelezően értékelendő meccs előtti és környezeti tényezők:
 Internetről beolvasott élő források (legújabb sporteredmények / előző 10 meccs / nyílt adatforrások / weblapadatok):
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Használd az internetről beolvasott legújabb sporteredményeket és az előző 10 meccs formáját a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket (legfeljebb ±{max_delta}), és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is. Ne találj ki valószínűségeket.
+Feladat: Használd az internetről beolvasott legújabb sporteredményeket és az előző 10 meccs formáját a 6 tényező értékeléséhez, határozd meg a home_delta és away_delta értékeket (legfeljebb ±{max_delta}), add meg opciókként a becsult_szazalek listát (0-100 közötti becslés minden aktív opcióra), és adj rövid összefoglalót, amelyben utalsz az előző 10 meccses formára is.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "tenyezo_hatasok": {{
@@ -207,6 +302,7 @@ Válaszolj pontosan ilyen JSON formátumban:
   }},
   "home_delta": 0.0,
   "away_delta": 0.0,
+  "becsult_szazalek": [50.0],
   "elemzes": "rövid indoklás az előző 10 meccs formájával"
 }}
 """
@@ -215,12 +311,12 @@ Válaszolj pontosan ilyen JSON formátumban:
         resp = client.chat.completions.create(
             model=model_name,
             temperature=safe_temp,
-            max_tokens=600,
+            max_tokens=650,
             response_format={"type": "json_object"},
             messages=[
                 {
                     "role": "system",
-                    "content": "Strukturált sportelemző paraméter-kinyerő vagy, aki az internetről beolvasott legújabb sporteredményeket és különösen az előző 10 meccs formáját, valamint mind a hat tényezőt figyelembe veszi. Csak JSON-t adj vissza.",
+                    "content": "Strukturált sportelemző vagy, aki az internetről beolvasott legújabb sporteredményeket és különösen az előző 10 meccs formáját, valamint mind a hat tényezőt figyelembe veszi. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -249,11 +345,13 @@ Válaszolj pontosan ilyen JSON formátumban:
 
         min_floor = 0.20 if sport == "Labdarúgás" else 20.0
         summary = str(data.get("elemzes", "")).strip() or "Modellalapú becslés az elérhető adatok alapján."
+        raw_pcts = data.get("becsult_szazalek")
         return (
             max(min_floor, round(base_home_metric + h_delta, 4)),
             max(min_floor, round(base_away_metric + a_delta, 4)),
             summary,
             factor_impacts,
+            raw_pcts if isinstance(raw_pcts, list) else None,
         )
     except Exception as e:
         empty_impacts = {key: 0.0 for key in CONTEXT_KEYS}
@@ -262,6 +360,7 @@ Válaszolj pontosan ilyen JSON formátumban:
             base_away_metric,
             f"Alapmodell aktív (LLM-módosító kihagyva: {type(e).__name__}).",
             empty_impacts,
+            None,
         )
 
 
@@ -325,7 +424,7 @@ def estimate_options_with_ai(
         feed_urls=feed_urls,
     )
 
-    adj_home, adj_away, summary, factor_impacts = extract_hybrid_adjustments(
+    adj_home, adj_away, summary, factor_impacts, raw_llm_pcts = extract_hybrid_adjustments(
         sport=sport,
         active_texts=active_texts,
         base_home_metric=num_home,
@@ -338,13 +437,38 @@ def estimate_options_with_ai(
         temperature=temperature,
     )
 
-    final_probs = _option_occurrence_probs(
+    model_probs = _option_occurrence_probs(
         sport=sport,
         active_texts=active_texts,
         adj_home=adj_home,
         adj_away=adj_away,
         mutually_exclusive=mutually_exclusive,
+        home_team=home_team,
+        away_team=away_team,
     )
+
+    final_probs = _blend_with_llm_estimates(
+        model_probs=model_probs,
+        raw_llm_pcts=raw_llm_pcts,
+        mutually_exclusive=mutually_exclusive,
+        model_weight=0.65,
+    )
+
+    try:
+        client = get_groq_client(api_key=api_key)
+        summary = _align_summary_with_probabilities(
+            client=client,
+            model_name=model_name,
+            temperature=temperature,
+            sport=sport,
+            active_texts=active_texts,
+            final_probs=final_probs,
+            initial_summary=summary,
+            adj_home=adj_home,
+            adj_away=adj_away,
+        )
+    except Exception:
+        pass
 
     for pos, (orig_idx, _) in enumerate(active_items):
         result[orig_idx] = round(final_probs[pos] * 100.0, 1)
