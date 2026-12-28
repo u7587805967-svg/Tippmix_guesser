@@ -169,7 +169,7 @@ def _fetch_raw_url(url: str, eff_iso: str, api_key: str = "") -> str:
 
 def _extract_query_terms(query: str) -> list[str]:
     cleaned = re.sub(
-        r"\b(hazai|vendég|vendeg|döntetlen|dontetlen|nyer|győzelem|gyozelem|opció|opcio|1x2|win|draw|home|away)\b",
+        r"\b(hazai|vendég|vendeg|döntetlen|dontetlen|nyer|győzelem|gyozelem|opció|opcio|1x2|win|draw|home|away|over|under|hendikep)\b",
         " ",
         query.lower(),
         flags=re.I,
@@ -189,17 +189,39 @@ def _recency_key(record: dict) -> str:
     return ts
 
 
-def _filter_records_by_query(records: list[dict], query: str, max_results: int) -> list[dict]:
+def _filter_records_by_date_and_query(
+    records: list[dict],
+    query: str,
+    max_results: int,
+    as_of_date: str = "",
+) -> list[dict]:
+    cutoff_date = as_of_date[:10] if as_of_date else ""
+    filtered_by_date: list[dict] = []
+    for r in records:
+        rec_date = _recency_key(r)
+        if cutoff_date and re.match(r"^20\d{2}-\d{2}-\d{2}$", rec_date):
+            if rec_date > cutoff_date:
+                continue
+        filtered_by_date.append(r)
+
+    pool_base = filtered_by_date if filtered_by_date else records
     terms = _extract_query_terms(query)
     if not terms:
-        ordered = sorted(records, key=_recency_key, reverse=True)
+        ordered = sorted(pool_base, key=_recency_key, reverse=True)
         return ordered[:max_results]
-    matched = [
-        r for r in records
-        if any(term in f"{r.get('source', '')} {r.get('text', '')}".lower() for term in terms)
-    ]
-    pool = matched if matched else records
-    ordered = sorted(pool, key=_recency_key, reverse=True)
+
+    scored: list[tuple[int, str, dict]] = []
+    for r in pool_base:
+        blob = f"{r.get('source', '')} {r.get('text', '')}".lower()
+        hits = sum(1 for term in terms if term in blob)
+        if hits > 0:
+            scored.append((hits, _recency_key(r), r))
+
+    if scored:
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in scored[:max_results]]
+
+    ordered = sorted(pool_base, key=_recency_key, reverse=True)
     return ordered[:max_results]
 
 
@@ -209,6 +231,7 @@ def _parse_payload_records(
     eff_iso: str,
     max_results: int,
     query: str = "",
+    as_of_date: str = "",
 ) -> list[dict]:
     stripped = raw_text.lstrip()
     if not stripped:
@@ -246,10 +269,10 @@ def _parse_payload_records(
                     records.append({
                         "source": str(item.get("source") or source_label),
                         "timestamp": str(item.get("updated_at") or item.get("date") or eff_iso),
-                        "text": cleaned[:300],
+                        "text": cleaned[:900],
                     })
             if records:
-                return _filter_records_by_query(records, query, max_results)
+                return _filter_records_by_date_and_query(records, query, max_results, as_of_date=as_of_date)
         except Exception:
             pass
 
@@ -267,10 +290,10 @@ def _parse_payload_records(
                     csv_records.append({
                         "source": source_label,
                         "timestamp": str(row.get("Date") or row.get("date") or row.get("updated_at") or eff_iso),
-                        "text": " | ".join(vals)[:300],
+                        "text": " | ".join(vals)[:900],
                     })
             if csv_records:
-                return _filter_records_by_query(csv_records, query, max_results)
+                return _filter_records_by_date_and_query(csv_records, query, max_results, as_of_date=as_of_date)
         except Exception:
             pass
 
@@ -289,7 +312,7 @@ def _parse_payload_records(
                     html_records.append({
                         "source": source_label,
                         "timestamp": eff_iso,
-                        "text": line[:300],
+                        "text": line[:900],
                     })
 
         if not html_records:
@@ -301,40 +324,40 @@ def _parse_payload_records(
                         html_records.append({
                             "source": source_label,
                             "timestamp": eff_iso,
-                            "text": line[:300],
+                            "text": line[:900],
                         })
 
-        return _filter_records_by_query(html_records, query, max_results)
+        return _filter_records_by_date_and_query(html_records, query, max_results, as_of_date=as_of_date)
 
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in stripped.splitlines() if ln.strip()]
     text_records = [
         {
             "source": source_label,
             "timestamp": eff_iso,
-            "text": ln[:300],
+            "text": ln[:900],
         }
         for ln in lines
     ]
-    return _filter_records_by_query(text_records, query, max_results)
+    return _filter_records_by_date_and_query(text_records, query, max_results, as_of_date=as_of_date)
 
 
 def _sport_keresesi_kifejezesek(query: str, sport: str = "", as_of_date: str = "") -> list[str]:
     terms = _extract_query_terms(query)
     subject = " ".join(terms).strip() or query.strip()
     s = _aktualis_szezon_infok()
-    date_tag = as_of_date.strip() or s["current_year"]
-    period_tag = f"{s['prev_year']} {s['current_year']} {s['season_dash']} {date_tag}".strip()
+    date_tag = as_of_date[:10].strip() if as_of_date else s["current_year"]
+    period_tag = f"{s['prev_year']} {s['current_year']} {s['season_dash']} before {date_tag}".strip()
 
     if sport == "Labdarúgás":
-        sport_terms = f"football soccer {period_tag} results last 10 matches form"
+        sport_terms = f"football soccer {period_tag} last 10 matches form injuries"
     elif sport == "Kosárlabda":
-        sport_terms = f"basketball {period_tag} results last 10 games form"
+        sport_terms = f"basketball {period_tag} last 10 games form injuries"
     else:
-        sport_terms = f"sports {period_tag} results last 10 matches form"
+        sport_terms = f"sports {period_tag} last 10 matches form injuries"
 
     variants = [
         f"{subject} {sport_terms}".strip(),
-        f"{subject} latest scores standings form {date_tag}".strip(),
+        f"{subject} injury news team form before {date_tag}".strip(),
     ]
     seen: list[str] = []
     for v in variants:
@@ -389,7 +412,7 @@ def _letolt_es_tisztit_html(url: str, timeout: int = 6) -> str:
         "Accept-Language": "hu-HU,hu;q=0.9,en-US;q=0.8,en;q=0.7",
     }
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers, verify=False) as http_client:
+        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers, verify=True) as http_client:
             resp = http_client.get(url)
             content_type = resp.headers.get("content-type", "").lower()
             if resp.status_code != 200:
@@ -401,7 +424,7 @@ def _letolt_es_tisztit_html(url: str, timeout: int = 6) -> str:
             if "text/csv" in content_type or "application/json" in content_type:
                 lines = raw_text.splitlines()
                 tail_text = "\n".join(lines[:1] + lines[-250:]) if len(lines) > 251 else raw_text
-                return tail_text[:6000]
+                return tail_text[:12000]
 
             if HAS_TRAFILATURA:
                 extracted = trafilatura.extract(
@@ -447,7 +470,7 @@ def _bm25_pontszam(query: str, szoveg: str) -> float:
     return float(scores[0]) if len(scores) > 0 else 0.0
 
 
-def _kiemel_relevans_ablakokat(query: str, full_text: str, max_chars: int = 1800) -> str:
+def _kiemel_relevans_ablakokat(query: str, full_text: str, max_chars: int = 2400) -> str:
     sentences = re.split(r"(?<=[.!?])\s+|\n+", full_text.strip())
     sentences = [s.strip() for s in sentences if len(s.strip()) > 12]
     if not sentences:
@@ -491,7 +514,13 @@ def _kiemel_relevans_ablakokat(query: str, full_text: str, max_chars: int = 1800
     return "\n\n[...] ".join(selected) if selected else full_text[:max_chars]
 
 
-def _nyilt_sport_adattar_kereses(query: str, sport: str, eff_iso: str, max_sources: int = 6) -> list[dict]:
+def _nyilt_sport_adattar_kereses(
+    query: str,
+    sport: str,
+    eff_iso: str,
+    max_sources: int = 6,
+    as_of_date: str = "",
+) -> list[dict]:
     candidates = list(_get_archive_urls(sport=sport))
 
     records: list[dict] = []
@@ -504,6 +533,7 @@ def _nyilt_sport_adattar_kereses(query: str, sport: str, eff_iso: str, max_sourc
                 eff_iso=eff_iso,
                 max_results=max_sources,
                 query=query,
+                as_of_date=as_of_date,
             )
             records.extend(parsed)
         except Exception:
@@ -514,7 +544,13 @@ def _nyilt_sport_adattar_kereses(query: str, sport: str, eff_iso: str, max_sourc
     return records[:max_sources]
 
 
-def _sport_web_kereses(query: str, sport: str, eff_date: str, eff_iso: str, max_sources: int = 10) -> list[dict]:
+def _sport_web_kereses(
+    query: str,
+    sport: str,
+    eff_date: str,
+    eff_iso: str,
+    max_sources: int = 10,
+) -> list[dict]:
     search_queries = _sport_keresesi_kifejezesek(query, sport=sport, as_of_date=eff_date)
     raw_results: list[dict] = []
     seen_urls: set[str] = set()
@@ -565,7 +601,7 @@ def _sport_web_kereses(query: str, sport: str, eff_date: str, eff_iso: str, max_
                     page_text = ""
 
                 if len(page_text) > 100:
-                    content = _kiemel_relevans_ablakokat(query, page_text, max_chars=1800)
+                    content = _kiemel_relevans_ablakokat(query, page_text, max_chars=2400)
                 else:
                     content = item["snippet"]
 
@@ -574,7 +610,7 @@ def _sport_web_kereses(query: str, sport: str, eff_date: str, eff_iso: str, max_
                 fetched_data.append({
                     "source": item["title"] or item["url"],
                     "timestamp": eff_iso,
-                    "text": content[:300],
+                    "text": content[:900],
                     "score": bm25_score + (rrf_score * 15.0),
                 })
 
@@ -596,10 +632,11 @@ def _sport_web_kereses(query: str, sport: str, eff_date: str, eff_iso: str, max_
             sport=sport,
             eff_iso=eff_iso,
             max_sources=max_sources - len(results),
+            as_of_date=eff_date,
         )
         results.extend(archive_records)
 
-    return results[:max_sources]
+    return _filter_records_by_date_and_query(results, query, max_sources, as_of_date=eff_date)[:max_results]
 
 
 def search_structured_web(
@@ -621,7 +658,7 @@ def search_structured_web(
     target_urls: list[tuple[str, str]] = []
     if base_url:
         params = {
-            "q": f"{query} {sport} last 10 matches form results {eff_date}".strip(),
+            "q": f"{query} {sport} last 10 matches form results before {eff_date}".strip(),
             "sport": sport,
             "date": eff_date,
             "as_of": eff_iso,
@@ -643,6 +680,7 @@ def search_structured_web(
                 eff_iso=eff_iso,
                 max_results=max_results,
                 query=query,
+                as_of_date=eff_date,
             )
             records.extend(parsed)
         except Exception:
@@ -660,4 +698,4 @@ def search_structured_web(
         )
         records.extend(web_fallback)
 
-    return records[:max_results]
+    return _filter_records_by_date_and_query(records, query, max_results, as_of_date=eff_date)[:max_results]
