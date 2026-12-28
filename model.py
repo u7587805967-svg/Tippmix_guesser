@@ -534,6 +534,7 @@ def compute_accuracy_metrics(df_logs: pd.DataFrame, bins: int = 5) -> dict[str, 
             "brier_score": None,
             "log_loss": None,
             "avg_clv": None,
+            "avg_ev": None,
             "calibration": [],
         }
 
@@ -567,12 +568,25 @@ def compute_accuracy_metrics(df_logs: pd.DataFrame, bins: int = 5) -> dict[str, 
     clv_series = df_logs["clv"].dropna().astype(float)
     avg_clv = round(float(clv_series.mean()), 4) if not clv_series.empty else None
 
+    ev_series = df_logs["ev"].dropna().astype(float) if "ev" in df_logs.columns else pd.Series(dtype=float)
+    if ev_series.empty and {"prob", "szorzo"}.issubset(df_logs.columns):
+        valid_odds = df_logs.dropna(subset=["prob", "szorzo"])
+        valid_odds = valid_odds[valid_odds["szorzo"].astype(float) > 1.0]
+        if not valid_odds.empty:
+            ev_vals = [
+                calculate_ev(float(r["prob"]), float(r["szorzo"]))
+                for _, r in valid_odds.iterrows()
+            ]
+            ev_series = pd.Series([v for v in ev_vals if v is not None], dtype=float)
+    avg_ev = round(float(ev_series.mean()), 4) if not ev_series.empty else None
+
     return {
         "count": int(len(df_logs)),
         "settled_count": int(len(settled)),
         "brier_score": brier,
         "log_loss": logloss,
         "avg_clv": avg_clv,
+        "avg_ev": avg_ev,
         "calibration": calibration,
     }
 
@@ -642,4 +656,48 @@ def backtest_out_of_sample(
         "brier_score": brier,
         "log_loss": logloss,
         "hit_rate": hit_rate,
+    }
+
+
+def tune_decay_and_prior_grid(
+    df_matches: pd.DataFrame,
+    sport: str,
+    half_life_candidates: tuple[float, ...] = (30.0, 45.0, 60.0),
+    prior_weight_candidates: tuple[float, ...] = (2.0, 4.0, 6.0),
+    rho: float | None = None,
+) -> dict[str, object]:
+    results: list[dict[str, object]] = []
+    best_entry: dict[str, object] | None = None
+    best_key: tuple[float, float] | None = None
+
+    for hl in half_life_candidates:
+        for pw in prior_weight_candidates:
+            res = backtest_out_of_sample(
+                df_matches=df_matches,
+                sport=sport,
+                half_life_days=float(hl),
+                rho=rho,
+                prior_weight=float(pw),
+            )
+            entry: dict[str, object] = {
+                "half_life_days": float(hl),
+                "prior_weight": float(pw),
+                "evaluated": res["evaluated"],
+                "brier_score": res["brier_score"],
+                "log_loss": res["log_loss"],
+                "hit_rate": res["hit_rate"],
+            }
+            results.append(entry)
+
+            brier_val = res["brier_score"]
+            logloss_val = res["log_loss"]
+            if brier_val is not None and logloss_val is not None:
+                score_key = (float(brier_val), float(logloss_val))
+                if best_key is None or score_key < best_key:
+                    best_key = score_key
+                    best_entry = entry
+
+    return {
+        "best": best_entry,
+        "grid": results,
     }
