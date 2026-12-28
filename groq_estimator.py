@@ -1,14 +1,31 @@
+import concurrent.futures
 import csv
 import io
 import json
 import os
 import re
+import urllib.parse
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from bs4 import BeautifulSoup
+import httpx
+from rank_bm25 import BM25Okapi
 import streamlit as st
 from groq import Groq
 from model import compute_sport_probabilities, normalize_probabilities
+
+try:
+    from duckduckgo_search import DDGS
+    HAS_DDGS = True
+except Exception:
+    HAS_DDGS = False
+
+try:
+    import trafilatura
+    HAS_TRAFILATURA = True
+except Exception:
+    HAS_TRAFILATURA = False
 
 
 CONTEXT_KEYS = (
@@ -206,6 +223,232 @@ def _parse_payload_records(raw_text: str, source_label: str, eff_iso: str, max_r
     ]
 
 
+def _sport_keresesi_kifejezesek(query: str, sport: str = "") -> list[str]:
+    base = query.strip()
+    if sport == "Labdarúgás":
+        sport_tag = "football soccer results last 10 matches form"
+    elif sport == "Kosárlabda":
+        sport_tag = "basketball results last 10 games form"
+    else:
+        sport_tag = "sports results last 10 matches form"
+
+    variants = [
+        f"{base} {sport_tag}".strip(),
+        f"{base} latest scores standings form".strip(),
+    ]
+    seen: list[str] = []
+    for v in variants:
+        if v and v not in seen:
+            seen.append(v)
+    return seen
+
+
+def _bing_ingyenes_kereses(query: str, max_results: int = 5) -> list[dict]:
+    results: list[dict] = []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept-Language": "hu-HU,hu;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    encoded_query = urllib.parse.quote(query)
+    search_url = f"https://www.bing.com/search?q={encoded_query}"
+
+    try:
+        with httpx.Client(timeout=5, follow_redirects=True, headers=headers) as client:
+            resp = client.get(search_url)
+            if resp.status_code == 200:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                items = soup.find_all("li", class_="b_algo")
+                for item in items[:max_results]:
+                    h2 = item.find("h2")
+                    if not h2:
+                        continue
+                    a_tag = h2.find("a")
+                    if not a_tag or not a_tag.get("href"):
+                        continue
+
+                    title = a_tag.get_text(strip=True)
+                    link = a_tag["href"]
+                    snippet_elem = item.find("p") or item.find("div", class_="b_caption")
+                    snippet = snippet_elem.get_text(strip=True) if snippet_elem else ""
+
+                    if link.startswith("http"):
+                        results.append({
+                            "title": title,
+                            "url": link,
+                            "snippet": snippet,
+                        })
+    except Exception:
+        pass
+    return results
+
+
+def _letolt_es_tisztit_html(url: str, timeout: int = 6) -> str:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "hu-HU,hu;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers, verify=False) as http_client:
+            resp = http_client.get(url)
+            content_type = resp.headers.get("content-type", "").lower()
+            if "text/html" not in content_type and "text/plain" not in content_type:
+                return ""
+            if resp.status_code != 200:
+                return ""
+
+            html_content = resp.text
+            if HAS_TRAFILATURA:
+                extracted = trafilatura.extract(
+                    html_content,
+                    include_comments=False,
+                    include_tables=True,
+                    favor_precision=True,
+                )
+                if extracted and len(extracted.strip()) > 120:
+                    return extracted.strip()
+
+            soup = BeautifulSoup(html_content, "html.parser")
+            for tag in soup(["script", "style", "nav", "footer", "header", "aside", "form", "iframe", "noscript", "svg"]):
+                tag.extract()
+
+            main_content = soup.find("main") or soup.find("article") or soup.find("body")
+            if main_content:
+                paragraphs = [elem.get_text(" ", strip=True) for elem in main_content.find_all(["p", "h1", "h2", "h3", "li", "td"])]
+                return "\n".join([p for p in paragraphs if len(p) > 20])
+    except Exception:
+        pass
+    return ""
+
+
+def _bm25_pontszam(query: str, szoveg: str) -> float:
+    tokens = [w for w in szoveg.lower().split() if w]
+    q_tokens = [w for w in query.lower().split() if w]
+    if not tokens or not q_tokens:
+        return 0.0
+    bm25 = BM25Okapi([tokens])
+    scores = bm25.get_scores(q_tokens)
+    return float(scores[0]) if len(scores) > 0 else 0.0
+
+
+def _kiemel_relevans_ablakokat(query: str, full_text: str, max_chars: int = 1800) -> str:
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", full_text.strip())
+    sentences = [s.strip() for s in sentences if len(s.strip()) > 15]
+    if not sentences:
+        return full_text[:max_chars]
+
+    windows: list[str] = []
+    window_size = 2
+    for i in range(0, max(1, len(sentences) - window_size + 1)):
+        chunk = " ".join(sentences[i : i + window_size])
+        if len(chunk) > 30:
+            windows.append(chunk)
+
+    if not windows:
+        return full_text[:max_chars]
+
+    q_words = {w.lower() for w in query.split() if len(w) > 2}
+    scored_windows: list[tuple[float, str]] = []
+    for chunk in windows:
+        c_low = chunk.lower()
+        overlap = sum(1 for w in q_words if w in c_low)
+        score = _bm25_pontszam(query, chunk) + (overlap * 1.5)
+        scored_windows.append((score, chunk))
+
+    scored_windows.sort(key=lambda x: x[0], reverse=True)
+    selected: list[str] = []
+    total_len = 0
+    seen: set[str] = set()
+
+    for _, chunk in scored_windows:
+        if chunk in seen:
+            continue
+        if total_len + len(chunk) > max_chars:
+            break
+        selected.append(chunk)
+        seen.add(chunk)
+        total_len += len(chunk)
+
+    return "\n\n[...] ".join(selected) if selected else full_text[:max_chars]
+
+
+def _sport_web_kereses(query: str, sport: str, eff_iso: str, max_sources: int = 10) -> list[dict]:
+    search_queries = _sport_keresesi_kifejezesek(query, sport=sport)
+    raw_results: list[dict] = []
+    seen_urls: set[str] = set()
+
+    for q_idx, sq in enumerate(search_queries):
+        if HAS_DDGS:
+            try:
+                with DDGS() as ddgs:
+                    for rank, r in enumerate(ddgs.text(sq, max_results=4)):
+                        url = r.get("href")
+                        if url and url not in seen_urls:
+                            seen_urls.add(url)
+                            raw_results.append({
+                                "title": r.get("title", ""),
+                                "url": url,
+                                "snippet": r.get("body", ""),
+                                "initial_rank": rank,
+                                "query_idx": q_idx,
+                            })
+            except Exception:
+                pass
+
+        if len(raw_results) < 8:
+            for rank, b_item in enumerate(_bing_ingyenes_kereses(sq, max_results=4)):
+                url = b_item["url"]
+                if url and url not in seen_urls:
+                    seen_urls.add(url)
+                    raw_results.append({
+                        "title": b_item["title"],
+                        "url": url,
+                        "snippet": b_item["snippet"],
+                        "initial_rank": rank + 1,
+                        "query_idx": q_idx,
+                    })
+
+    if not raw_results:
+        return []
+
+    fetched_data: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+        future_to_item = {
+            executor.submit(_letolt_es_tisztit_html, item["url"]): item
+            for item in raw_results[:8]
+        }
+        for future in concurrent.futures.as_completed(future_to_item):
+            item = future_to_item[future]
+            try:
+                page_text = future.result()
+            except Exception:
+                page_text = ""
+
+            if len(page_text) > 100:
+                content = _kiemel_relevans_ablakokat(query, page_text, max_chars=1800)
+            else:
+                content = item["snippet"]
+
+            bm25_score = _bm25_pontszam(query, f"{item['title']} {content}")
+            rrf_score = 1.0 / (60 + item["initial_rank"])
+            fetched_data.append({
+                "source": item["title"] or item["url"],
+                "timestamp": eff_iso,
+                "text": content[:300],
+                "score": bm25_score + (rrf_score * 15.0),
+            })
+
+    fetched_data.sort(key=lambda x: x["score"], reverse=True)
+    return [
+        {
+            "source": item["source"],
+            "timestamp": item["timestamp"],
+            "text": item["text"],
+        }
+        for item in fetched_data[:max_sources]
+    ]
+
+
 def search_structured_web(
     query: str,
     sport: str = "",
@@ -248,6 +491,15 @@ def search_structured_web(
             continue
         if len(records) >= max_results:
             break
+
+    if len(records) < max_results and query.strip():
+        web_fallback = _sport_web_kereses(
+            query=query,
+            sport=sport,
+            eff_iso=eff_iso,
+            max_sources=max_results - len(records),
+        )
+        records.extend(web_fallback)
 
     return records[:max_results]
 
