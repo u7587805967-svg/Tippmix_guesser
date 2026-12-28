@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import time
 import unicodedata
 import urllib.parse
 from datetime import datetime
@@ -25,6 +26,25 @@ try:
     HAS_TRAFILATURA = True
 except Exception:
     HAS_TRAFILATURA = False
+
+
+CACHE_TTL_SECONDS = 900
+_MEMORY_CACHE: dict[str, tuple[float, object]] = {}
+
+
+def _cache_get(key: str) -> tuple[bool, object]:
+    now = time.monotonic()
+    entry = _MEMORY_CACHE.get(key)
+    if entry is not None:
+        exp_ts, val = entry
+        if now < exp_ts:
+            return True, val
+        _MEMORY_CACHE.pop(key, None)
+    return False, None
+
+
+def _cache_set(key: str, value: object, ttl_seconds: int = CACHE_TTL_SECONDS) -> None:
+    _MEMORY_CACHE[key] = (time.monotonic() + max(1, int(ttl_seconds)), value)
 
 
 def _aktualis_szezon_infok(now: datetime | None = None) -> dict[str, str]:
@@ -151,6 +171,11 @@ def get_live_feed_urls(feed_urls: list[str] | None = None) -> list[str]:
 
 
 def _fetch_raw_url(url: str, eff_iso: str, api_key: str = "") -> str:
+    cache_key = f"raw_url:{url}:{bool(api_key)}"
+    hit, cached = _cache_get(cache_key)
+    if hit and isinstance(cached, str):
+        return cached
+
     headers = {
         "Accept": "application/json, text/csv, text/plain, text/html, */*",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -164,7 +189,10 @@ def _fetch_raw_url(url: str, eff_iso: str, api_key: str = "") -> str:
     with urlopen(req, timeout=8) as resp:
         raw_bytes = resp.read()
         charset = resp.headers.get_content_charset() or "utf-8"
-        return raw_bytes.decode(charset, errors="replace")
+        decoded = raw_bytes.decode(charset, errors="replace")
+
+    _cache_set(cache_key, decoded, ttl_seconds=CACHE_TTL_SECONDS)
+    return decoded
 
 
 def _strip_accents(text: str) -> str:
@@ -224,6 +252,20 @@ def _extract_team_candidates(query: str) -> list[str]:
         if len(tok) >= 2 and tok not in candidates:
             candidates.append(tok)
     return candidates
+
+
+def _team_match_score(blob_norm: str, team_candidates: list[str]) -> tuple[int, int]:
+    if not team_candidates:
+        return 0, 0
+    matched_teams = 0
+    total_hits = 0
+    for cand in team_candidates:
+        vars_list = _normalize_team_variants(cand)
+        hits = sum(1 for v in vars_list if len(v) >= 2 and re.search(rf"(?<!\w){re.escape(v)}(?!\w)", blob_norm))
+        if hits > 0:
+            matched_teams += 1
+            total_hits += hits
+    return matched_teams, total_hits
 
 
 def _extract_query_terms(query: str) -> list[str]:
@@ -336,8 +378,9 @@ def _filter_records_by_date_and_query(
     else:
         pool_base = strict_dated + undated
 
+    team_candidates = _extract_team_candidates(query)
     terms = _extract_query_terms(query)
-    if not terms:
+    if not terms and not team_candidates:
         ordered = sorted(
             pool_base,
             key=lambda x: (_domain_signal_score(f"{x.get('source', '')} {x.get('text', '')}"), _recency_key(x)),
@@ -349,9 +392,18 @@ def _filter_records_by_date_and_query(
     for r in pool_base:
         blob_raw = f"{r.get('source', '')} {r.get('text', '')}"
         blob = _strip_accents(blob_raw.lower())
-        hits = sum(1 for term in terms if term in blob)
-        if hits > 0:
-            total_pts = float(hits) * 2.0 + _domain_signal_score(blob_raw)
+        matched_teams, team_hits = _team_match_score(blob, team_candidates)
+        if team_candidates and matched_teams == 0:
+            continue
+        term_hits = sum(1 for term in terms if term in blob)
+        if term_hits > 0 or matched_teams > 0:
+            both_bonus = 6.0 if matched_teams >= 2 else (2.5 if matched_teams == 1 else 0.0)
+            total_pts = (
+                both_bonus
+                + float(team_hits) * 2.5
+                + float(term_hits) * 1.5
+                + _domain_signal_score(blob_raw)
+            )
             scored.append((total_pts, _recency_key(r), r))
 
     if scored:
@@ -512,6 +564,11 @@ def _sport_keresesi_kifejezesek(query: str, sport: str = "", as_of_date: str = "
 
 
 def _bing_ingyenes_kereses(query: str, max_results: int = 5) -> list[dict]:
+    cache_key = f"bing:{query}:{max_results}"
+    hit, cached = _cache_get(cache_key)
+    if hit and isinstance(cached, list):
+        return list(cached)
+
     results: list[dict] = []
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -547,62 +604,71 @@ def _bing_ingyenes_kereses(query: str, max_results: int = 5) -> list[dict]:
                         })
     except Exception:
         pass
-    return results
+
+    _cache_set(cache_key, results, ttl_seconds=CACHE_TTL_SECONDS)
+    return list(results)
 
 
 def _letolt_es_tisztit_html(url: str, timeout: int = 6) -> str:
+    cache_key = f"clean_url:{url}"
+    hit, cached = _cache_get(cache_key)
+    if hit and isinstance(cached, str):
+        return cached
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "hu-HU,hu;q=0.9,en-US;q=0.8,en;q=0.7",
     }
+    cleaned_out = ""
     try:
         with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers, verify=True) as http_client:
             resp = http_client.get(url)
             content_type = resp.headers.get("content-type", "").lower()
-            if resp.status_code != 200:
-                return ""
-            if not any(t in content_type for t in ("text/html", "text/plain", "text/csv", "application/json")):
-                return ""
+            if resp.status_code == 200 and any(
+                t in content_type for t in ("text/html", "text/plain", "text/csv", "application/json")
+            ):
+                raw_text = resp.text
+                if "text/csv" in content_type or "application/json" in content_type:
+                    lines = raw_text.splitlines()
+                    tail_text = "\n".join(lines[:1] + lines[-250:]) if len(lines) > 251 else raw_text
+                    cleaned_out = tail_text[:12000]
+                else:
+                    if HAS_TRAFILATURA:
+                        extracted = trafilatura.extract(
+                            raw_text,
+                            include_comments=False,
+                            include_tables=True,
+                            favor_precision=True,
+                        )
+                        if extracted and len(extracted.strip()) > 100:
+                            cleaned_out = extracted.strip()
 
-            raw_text = resp.text
-            if "text/csv" in content_type or "application/json" in content_type:
-                lines = raw_text.splitlines()
-                tail_text = "\n".join(lines[:1] + lines[-250:]) if len(lines) > 251 else raw_text
-                return tail_text[:12000]
+                    if not cleaned_out:
+                        soup = BeautifulSoup(raw_text, "html.parser")
+                        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "form", "iframe", "noscript", "svg"]):
+                            tag.extract()
 
-            if HAS_TRAFILATURA:
-                extracted = trafilatura.extract(
-                    raw_text,
-                    include_comments=False,
-                    include_tables=True,
-                    favor_precision=True,
-                )
-                if extracted and len(extracted.strip()) > 100:
-                    return extracted.strip()
+                        parts: list[str] = []
+                        for tr in soup.find_all("tr"):
+                            cells = [re.sub(r"\s+", " ", td.get_text(" ", strip=True)).strip() for td in tr.find_all(["th", "td"])]
+                            cells = [c for c in cells if c]
+                            if len(cells) >= 2:
+                                parts.append(" | ".join(cells))
 
-            soup = BeautifulSoup(raw_text, "html.parser")
-            for tag in soup(["script", "style", "nav", "footer", "header", "aside", "form", "iframe", "noscript", "svg"]):
-                tag.extract()
+                        main_content = soup.find("main") or soup.find("article") or soup.find("body")
+                        if main_content:
+                            for elem in main_content.find_all(["p", "h1", "h2", "h3", "li"]):
+                                txt = re.sub(r"\s+", " ", elem.get_text(" ", strip=True)).strip()
+                                if len(txt) > 20:
+                                    parts.append(txt)
 
-            parts: list[str] = []
-            for tr in soup.find_all("tr"):
-                cells = [re.sub(r"\s+", " ", td.get_text(" ", strip=True)).strip() for td in tr.find_all(["th", "td"])]
-                cells = [c for c in cells if c]
-                if len(cells) >= 2:
-                    parts.append(" | ".join(cells))
-
-            main_content = soup.find("main") or soup.find("article") or soup.find("body")
-            if main_content:
-                for elem in main_content.find_all(["p", "h1", "h2", "h3", "li"]):
-                    txt = re.sub(r"\s+", " ", elem.get_text(" ", strip=True)).strip()
-                    if len(txt) > 20:
-                        parts.append(txt)
-
-            return "\n".join(parts)
+                        cleaned_out = "\n".join(parts)
     except Exception:
-        pass
-    return ""
+        cleaned_out = ""
+
+    _cache_set(cache_key, cleaned_out, ttl_seconds=CACHE_TTL_SECONDS)
+    return cleaned_out
 
 
 def _bm25_pontszam(query: str, szoveg: str) -> float:
@@ -697,27 +763,41 @@ def _sport_web_kereses(
     eff_iso: str,
     max_sources: int = 10,
 ) -> list[dict]:
+    cache_key = f"web_search:{query}:{sport}:{eff_date}:{max_sources}"
+    hit, cached = _cache_get(cache_key)
+    if hit and isinstance(cached, list):
+        return [dict(item) for item in cached]
+
     search_queries = _sport_keresesi_kifejezesek(query, sport=sport, as_of_date=eff_date)
     raw_results: list[dict] = []
     seen_urls: set[str] = set()
 
     for q_idx, sq in enumerate(search_queries):
         if HAS_DDGS:
-            try:
-                with DDGS() as ddgs:
-                    for rank, r in enumerate(ddgs.text(sq, max_results=5)):
-                        url = r.get("href")
-                        if url and url not in seen_urls:
-                            seen_urls.add(url)
-                            raw_results.append({
-                                "title": r.get("title", ""),
-                                "url": url,
-                                "snippet": r.get("body", ""),
-                                "initial_rank": rank,
-                                "query_idx": q_idx,
-                            })
-            except Exception:
-                pass
+            ddgs_key = f"ddgs:{sq}:5"
+            ddgs_hit, ddgs_cached = _cache_get(ddgs_key)
+            if ddgs_hit and isinstance(ddgs_cached, list):
+                ddgs_items = ddgs_cached
+            else:
+                ddgs_items = []
+                try:
+                    with DDGS() as ddgs:
+                        ddgs_items = list(ddgs.text(sq, max_results=5))
+                except Exception:
+                    ddgs_items = []
+                _cache_set(ddgs_key, ddgs_items, ttl_seconds=CACHE_TTL_SECONDS)
+
+            for rank, r in enumerate(ddgs_items):
+                url = r.get("href")
+                if url and url not in seen_urls:
+                    seen_urls.add(url)
+                    raw_results.append({
+                        "title": r.get("title", ""),
+                        "url": url,
+                        "snippet": r.get("body", ""),
+                        "initial_rank": rank,
+                        "query_idx": q_idx,
+                    })
 
         if len(raw_results) < 6:
             for rank, b_item in enumerate(_bing_ingyenes_kereses(sq, max_results=5)):
@@ -774,7 +854,9 @@ def _sport_web_kereses(
         if str(item.get("text", "")).strip()
     ]
 
-    return _filter_records_by_date_and_query(results, query, max_sources, as_of_date=eff_date)[:max_sources]
+    filtered = _filter_records_by_date_and_query(results, query, max_sources, as_of_date=eff_date)[:max_sources]
+    _cache_set(cache_key, filtered, ttl_seconds=CACHE_TTL_SECONDS)
+    return [dict(item) for item in filtered]
 
 
 def search_structured_web(
