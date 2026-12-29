@@ -9,7 +9,6 @@ import unicodedata
 import urllib.parse
 from datetime import datetime
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 from bs4 import BeautifulSoup
 import httpx
 from rank_bm25 import BM25Okapi
@@ -29,6 +28,7 @@ except Exception:
 
 
 CACHE_TTL_SECONDS = 900
+MAX_CACHE_ENTRIES = 512
 _MEMORY_CACHE: dict[str, tuple[float, object]] = {}
 
 
@@ -44,7 +44,14 @@ def _cache_get(key: str) -> tuple[bool, object]:
 
 
 def _cache_set(key: str, value: object, ttl_seconds: int = CACHE_TTL_SECONDS) -> None:
-    _MEMORY_CACHE[key] = (time.monotonic() + max(1, int(ttl_seconds)), value)
+    now = time.monotonic()
+    expired = [k for k, (exp_ts, _) in _MEMORY_CACHE.items() if exp_ts <= now]
+    for k in expired:
+        _MEMORY_CACHE.pop(k, None)
+    while len(_MEMORY_CACHE) >= MAX_CACHE_ENTRIES:
+        oldest_key = next(iter(_MEMORY_CACHE))
+        _MEMORY_CACHE.pop(oldest_key, None)
+    _MEMORY_CACHE[key] = (now + max(1, int(ttl_seconds)), value)
 
 
 def _aktualis_szezon_infok(now: datetime | None = None) -> dict[str, str]:
@@ -103,12 +110,10 @@ def _get_archive_urls(sport: str = "") -> tuple[str, ...]:
     fb_urls = list(_get_football_urls())
     bb_urls = list(_get_basketball_urls())
 
-    if sport == "Labdarúgás":
-        defaults = fb_urls
-    elif sport == "Kosárlabda":
+    if sport == "Kosárlabda":
         defaults = bb_urls
     else:
-        defaults = fb_urls + bb_urls
+        defaults = fb_urls
 
     combined: list[str] = []
     for u in extra + defaults:
@@ -185,11 +190,10 @@ def _fetch_raw_url(url: str, eff_iso: str, api_key: str = "") -> str:
         headers["Authorization"] = f"Bearer {api_key}"
         headers["X-API-Key"] = api_key
 
-    req = Request(url, headers=headers)
-    with urlopen(req, timeout=8) as resp:
-        raw_bytes = resp.read()
-        charset = resp.headers.get_content_charset() or "utf-8"
-        decoded = raw_bytes.decode(charset, errors="replace")
+    with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+        decoded = resp.text
 
     _cache_set(cache_key, decoded, ttl_seconds=CACHE_TTL_SECONDS)
     return decoded
@@ -464,28 +468,6 @@ def _parse_payload_records(
         except Exception:
             pass
 
-    if "," in stripped or ";" in stripped:
-        first_line = stripped.splitlines()[0]
-        delimiter = ";" if first_line.count(";") > first_line.count(",") else ","
-        try:
-            reader = csv.DictReader(io.StringIO(stripped), delimiter=delimiter)
-            csv_records: list[dict] = []
-            for row in reader:
-                if not isinstance(row, dict):
-                    continue
-                vals = [f"{k}: {str(v).strip()}" for k, v in row.items() if k and str(v or "").strip()]
-                if vals:
-                    dt_val = str(row.get("Date") or row.get("date") or row.get("updated_at") or "").strip()
-                    csv_records.append({
-                        "source": source_label,
-                        "timestamp": dt_val,
-                        "text": " | ".join(vals)[:900],
-                    })
-            if csv_records:
-                return _filter_records_by_date_and_query(csv_records, query, max_results, as_of_date=as_of_date)
-        except Exception:
-            pass
-
     if "<html" in stripped.lower() or "<!doctype html" in stripped.lower() or "<body" in stripped.lower():
         soup = BeautifulSoup(stripped, "html.parser")
         for tag in soup(["script", "style", "nav", "footer", "header", "aside", "form", "iframe", "noscript", "svg"]):
@@ -518,14 +500,36 @@ def _parse_payload_records(
 
         return _filter_records_by_date_and_query(html_records, query, max_results, as_of_date=as_of_date)
 
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in stripped.splitlines() if ln.strip()]
+    lines_list = stripped.splitlines()
+    if len(lines_list) >= 2 and ("," in lines_list[0] or ";" in lines_list[0]):
+        delimiter = ";" if lines_list[0].count(";") > lines_list[0].count(",") else ","
+        try:
+            reader = csv.DictReader(io.StringIO(stripped), delimiter=delimiter)
+            csv_records: list[dict] = []
+            for row in reader:
+                if not isinstance(row, dict):
+                    continue
+                vals = [f"{k}: {str(v).strip()}" for k, v in row.items() if k and str(v or "").strip()]
+                if vals:
+                    dt_val = str(row.get("Date") or row.get("date") or row.get("updated_at") or "").strip()
+                    csv_records.append({
+                        "source": source_label,
+                        "timestamp": dt_val,
+                        "text": " | ".join(vals)[:900],
+                    })
+            if csv_records:
+                return _filter_records_by_date_and_query(csv_records, query, max_results, as_of_date=as_of_date)
+        except Exception:
+            pass
+
     text_records = [
         {
             "source": source_label,
             "timestamp": "",
-            "text": ln[:900],
+            "text": re.sub(r"\s+", " ", ln).strip()[:900],
         }
-        for ln in lines
+        for ln in lines_list
+        if ln.strip()
     ]
     return _filter_records_by_date_and_query(text_records, query, max_results, as_of_date=as_of_date)
 
@@ -536,12 +540,7 @@ def _sport_keresesi_kifejezesek(query: str, sport: str = "", as_of_date: str = "
     date_tag = _parse_iso_date(as_of_date) or (as_of_date[:10].strip() if as_of_date else s["current_year"])
     season_tag = f"{s['season_dash']} {s['current_year']}"
 
-    if sport == "Labdarúgás":
-        sport_kw = "football soccer"
-    elif sport == "Kosárlabda":
-        sport_kw = "basketball"
-    else:
-        sport_kw = "sports"
+    sport_kw = "basketball" if sport == "Kosárlabda" else "football soccer"
 
     variants: list[str] = []
     if team_chunks:
@@ -578,7 +577,7 @@ def _bing_ingyenes_kereses(query: str, max_results: int = 5) -> list[dict]:
     search_url = f"https://www.bing.com/search?q={encoded_query}"
 
     try:
-        with httpx.Client(timeout=5, follow_redirects=True, headers=headers) as client:
+        with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
             resp = client.get(search_url)
             if resp.status_code == 200:
                 soup = BeautifulSoup(resp.text, "html.parser")
@@ -622,7 +621,7 @@ def _letolt_es_tisztit_html(url: str, timeout: int = 6) -> str:
     }
     cleaned_out = ""
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers, verify=True) as http_client:
+        with httpx.Client(timeout=float(timeout), follow_redirects=True, headers=headers, verify=True) as http_client:
             resp = http_client.get(url)
             content_type = resp.headers.get("content-type", "").lower()
             if resp.status_code == 200 and any(
@@ -788,13 +787,13 @@ def _sport_web_kereses(
                 _cache_set(ddgs_key, ddgs_items, ttl_seconds=CACHE_TTL_SECONDS)
 
             for rank, r in enumerate(ddgs_items):
-                url = r.get("href")
+                url = r.get("href") or r.get("url")
                 if url and url not in seen_urls:
                     seen_urls.add(url)
                     raw_results.append({
                         "title": r.get("title", ""),
                         "url": url,
-                        "snippet": r.get("body", ""),
+                        "snippet": r.get("body") or r.get("snippet", ""),
                         "initial_rank": rank,
                         "query_idx": q_idx,
                     })
