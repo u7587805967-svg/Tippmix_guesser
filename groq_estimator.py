@@ -76,6 +76,25 @@ def _is_meaningful_option(text: str, home_team: str = "", away_team: str = "") -
     return len(re.findall(r"[a-z0-9]", low)) >= 3
 
 
+def _heuristic_surreal_flags(sport: str, active_texts: list[str]) -> list[bool]:
+    flags: list[bool] = []
+    for txt in active_texts:
+        low = _norm_text(txt)
+        nums = [abs(float(m.group(1).replace(",", "."))) for m in re.finditer(r"(?<![a-z0-9])([+-]?\d+(?:[.,]\d+)?)", low)]
+        is_sur = False
+        if sport == "Labdarúgás":
+            if any(n > 20.0 for n in nums):
+                is_sur = True
+        elif sport == "Kosárlabda":
+            if any(n > 250.0 for n in nums):
+                is_sur = True
+        else:
+            if any(n > 500.0 for n in nums):
+                is_sur = True
+        flags.append(is_sur)
+    return flags
+
+
 def get_current_time_context() -> dict[str, str]:
     now_local = datetime.now().astimezone()
     now_utc = datetime.now(timezone.utc)
@@ -336,16 +355,16 @@ def _compute_dynamic_model_weight(
         away_matches_used=away_matches_used,
         live_records_count=live_records_count,
     )
-    weight = 0.52 - (0.14 * evidence_score)
-    return round(max(0.35, min(0.60, weight)), 4)
+    weight = 0.32 - (0.08 * evidence_score)
+    return round(max(0.20, min(0.35, weight)), 4)
 
 
 def _blend_with_llm_estimates(
     model_probs: list[float],
     raw_llm_pcts: object,
     mutually_exclusive: bool,
-    model_weight: float = 0.45,
-    max_llm_shift: float = 0.32,
+    model_weight: float = 0.28,
+    max_llm_shift: float = 0.45,
     delta_home: float = 0.0,
     delta_away: float = 0.0,
     active_texts: list[str] | None = None,
@@ -379,11 +398,9 @@ def _blend_with_llm_estimates(
         if llm_sum > 0:
             llm_probs = [p / llm_sum for p in llm_probs]
 
-    conf_factor = 0.65 + 0.35 * max(0.0, min(1.0, data_confidence))
-    w_model = max(0.25, min(0.75, float(model_weight)))
-    w_llm = min(0.75, (1.0 - w_model) * conf_factor)
-    w_model = 1.0 - w_llm
-    cap = max(0.08, min(0.45, float(max_llm_shift) * conf_factor))
+    w_model = max(0.20, min(0.45, float(model_weight)))
+    w_llm = 1.0 - w_model
+    cap = max(0.20, min(0.75, float(max_llm_shift)))
 
     net_margin_shift = float(delta_home) - float(delta_away)
     texts = active_texts or [""] * len(model_probs)
@@ -403,7 +420,7 @@ def _blend_with_llm_estimates(
 
         adjusted_lp = lp
         if abs(net_margin_shift) > 1e-6 and dir_hint != 0.0:
-            smooth_nudging = max(-0.08, min(0.08, net_margin_shift * 0.05 * dir_hint))
+            smooth_nudging = max(-0.10, min(0.10, net_margin_shift * 0.06 * dir_hint))
             adjusted_lp = max(0.0, min(1.0, lp + smooth_nudging))
 
         raw_mix = w_model * mp + w_llm * adjusted_lp
@@ -443,7 +460,7 @@ Kiszámolt végleges valószínűségek:
 Eredeti elemzés:
 {initial_summary}
 
-Feladat: Írd át vagy finomítsd úgy az elemzést (1-3 mondatban, magyarul), hogy teljes összhangban legyen a fenti végleges százalékokkal, ne cserélje fel a hazai és a vendég csapatot, és ha van szürreális/irreális opció, egyértelműen mondja ki, hogy sportági szempontból irreális és 0%-hoz közeli/0% esélyű. Ne írjon ellentmondó következtetést a százalékokhoz képest.
+Feladat: Írd át vagy finomítsd úgy az elemzést (1-3 mondatban, magyarul), hogy teljes összhangban legyen a fenti végleges százalékokkal, ne cserélje fel a hazai és a vendég csapatot, és ha van szürreális/irreális opció, egyértelműen mondja ki, hogy sportági szempontból irreális és 0% esélyű. Ne írjon ellentmondó következtetést a százalékokhoz képest.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "elemzes": "összehangolt rövid összefoglaló"
@@ -488,7 +505,6 @@ def extract_hybrid_adjustments(
     has_numeric_context_shift: bool = False,
     data_confidence: float = 0.0,
 ) -> tuple[float, float, str, dict[str, float], list[float] | None, list[bool]]:
-    conf_scale = 0.65 + 0.35 * max(0.0, min(1.0, data_confidence))
     ctx = normalize_match_context(match_context)
     db_lines = _format_db_recent_matches(
         db_recent_matches or [],
@@ -501,12 +517,13 @@ def extract_hybrid_adjustments(
         away_team=away_team,
     )
     web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
-    delta_scale = (0.85 if has_numeric_context_shift else 1.0) * conf_scale
-    max_delta = (0.65 if sport == "Labdarúgás" else 8.0) * delta_scale
-    factor_cap = (0.18 if sport == "Labdarúgás" else 2.0) * delta_scale
+    delta_scale = 0.90 if has_numeric_context_shift else 1.0
+    max_delta = (0.75 if sport == "Labdarúgás" else 9.0) * delta_scale
+    factor_cap = (0.20 if sport == "Labdarúgás" else 2.5) * delta_scale
     safe_temp = max(0.0, min(1.5, float(temperature)))
     mode_label = "Kölcsönösen kizáró (összegük 100%)" if mutually_exclusive else "Önálló opciók"
     indexed_options = "\n".join(f"{i + 1}. {opt}" for i, opt in enumerate(active_texts))
+    default_surreal = _heuristic_surreal_flags(sport, active_texts)
 
     prompt = f"""
 Aktuális pontos idő: {time_ctx["iso_local"]} (Dátum: {time_ctx["date_local"]}, Idő: {time_ctx["time_local"]})
@@ -538,7 +555,7 @@ Internetről beolvasott nyers források:
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
 Feladat:
-- Vizsgáld meg minden egyes opciót, hogy sportági szempontból szürreális/irreális-e (például több száz vagy több tízezer gól/pont egy meccsen, fizikai/sportági képtelenség). Ha egy opció szürreális, a `szurrealis_opciok` listában az adott indexnél `true` legyen, és a `becsult_szazalek` listában `0.0` szerepeljen hozzá.
+- Vizsgáld meg minden egyes opciót, hogy sportági szempontból szürreális/irreális-e (például több tucat vagy több száz/tízezer gól/pont egy meccsen, fizikai/sportági képtelenség). Ha egy opció szürreális, a `szurrealis_opciok` listában az adott indexnél `true` legyen, és a `becsult_szazalek` listában `0.0` szerepeljen hozzá.
 - Használd a rendszerezett előző 10 meccs sorokat és a 6 tényezőt a `home_delta` és `away_delta` meghatározásához (legfeljebb ±{round(max_delta, 4)}). A `home_delta` a hazai csapatra ({home_team or "Hazai"}), az `away_delta` a vendég csapatra ({away_team or "Vendég"}) vonatkozzon.
 - Add meg a reális opciókra a saját becslésedet a `becsult_szazalek` listában (pontosan {len(active_texts)} elemű tömb, {mode_label}), és adj rövid összefoglalót.
 Válaszolj pontosan ilyen JSON formátumban:
@@ -558,7 +575,6 @@ Válaszolj pontosan ilyen JSON formátumban:
   "elemzes": "rövid indoklás"
 }}
 """
-    default_surreal = [False] * len(active_texts)
     try:
         client = get_groq_client(api_key=api_key)
         resp = client.chat.completions.create(
@@ -578,8 +594,8 @@ Válaszolj pontosan ilyen JSON formátumban:
         raw_surreal = data.get("szurrealis_opciok")
         surreal_flags: list[bool] = []
         if isinstance(raw_surreal, list) and len(raw_surreal) == len(active_texts):
-            for item in raw_surreal:
-                surreal_flags.append(bool(item))
+            for item, h_flag in zip(raw_surreal, default_surreal):
+                surreal_flags.append(bool(item) or bool(h_flag))
         else:
             surreal_flags = list(default_surreal)
 
@@ -777,7 +793,7 @@ def estimate_options_with_ai(
         raw_llm_pcts=raw_llm_pcts,
         mutually_exclusive=mutually_exclusive,
         model_weight=model_weight,
-        max_llm_shift=0.32,
+        max_llm_shift=0.45,
         delta_home=adj_home - num_home,
         delta_away=adj_away - num_away,
         active_texts=active_texts,
@@ -810,8 +826,8 @@ def estimate_options_with_ai(
         if note and note.strip() not in summary:
             summary = f"{summary.rstrip()}{note}".strip()
 
-    for pos, (orig_idx, _) in enumerate(valid_items):
-        result[orig_idx] = round(final_probs[pos] * 100.0, 1)
+    for pos, (orig_idx, is_surreal) in enumerate(( (idx, surreal_flags[p]) for p, (idx, _) in enumerate(valid_items) )):
+        result[orig_idx] = 0.0 if is_surreal else round(final_probs[pos] * 100.0, 1)
 
     combined_factors = {
         k: round(numeric_ctx_deltas.get(k, 0.0) + factor_impacts.get(k, 0.0), 4)
