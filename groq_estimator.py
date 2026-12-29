@@ -1,5 +1,4 @@
 import json
-import math
 import os
 import re
 import unicodedata
@@ -8,14 +7,9 @@ import streamlit as st
 from groq import Groq
 from model import (
     apply_context_numeric_adjustments,
-    compute_sport_probabilities,
     compute_team_strengths_from_history,
     load_recent_matches,
-    matrix_handicap_prob,
-    matrix_over_under_prob,
-    matrix_team_goals_prob,
     normalize_probabilities,
-    poisson_pmf,
 )
 from web_engine import search_structured_web
 
@@ -74,25 +68,6 @@ def _is_meaningful_option(text: str, home_team: str = "", away_team: str = "") -
     if any(k in low for k in ("gol", "lo", "szerez", "score", "pont", "tobb", "kevesebb", "felett", "alatt", "nyer", "gyozelem", "win")):
         return True
     return len(re.findall(r"[a-z0-9]", low)) >= 3
-
-
-def _heuristic_surreal_flags(sport: str, active_texts: list[str]) -> list[bool]:
-    flags: list[bool] = []
-    for txt in active_texts:
-        low = _norm_text(txt)
-        nums = [abs(float(m.group(1).replace(",", "."))) for m in re.finditer(r"(?<![a-z0-9])([+-]?\d+(?:[.,]\d+)?)", low)]
-        is_sur = False
-        if sport == "Labdarúgás":
-            if any(n > 20.0 for n in nums):
-                is_sur = True
-        elif sport == "Kosárlabda":
-            if any(n > 250.0 for n in nums):
-                is_sur = True
-        else:
-            if any(n > 500.0 for n in nums):
-                is_sur = True
-        flags.append(is_sur)
-    return flags
 
 
 def get_current_time_context() -> dict[str, str]:
@@ -196,298 +171,31 @@ def _format_web_recent_matches(
     return lines
 
 
-def _detect_market_type(active_texts: list[str]) -> str:
-    joined = " ".join(_norm_text(t) for t in active_texts)
-    if re.search(r"(?<!\w)(dontetlen|x|draw|1x2)(?!\w)", joined):
-        return "1x2"
-    if any(k in joined for k in ("over", "under", "tobb mint", "kevesebb mint", "felett", "alatt", "osszes gol", "osszes pont")):
-        return "over_under"
-    if any(k in joined for k in ("hendikep", "handicap")):
-        return "handicap"
-    return "general"
-
-
-def _parse_threshold(text: str) -> float | None:
-    m = re.search(r"(?<![a-z0-9])([+-]?\d+(?:[.,]\d+)?)", text.lower())
-    if not m:
-        return None
-    try:
-        return float(m.group(1).replace(",", "."))
-    except Exception:
-        return None
-
-
-def _poisson_at_least(k_threshold: float, lam: float) -> float:
-    k_int = max(1, int(math.ceil(k_threshold - 1e-9)))
-    le_prob = sum(poisson_pmf(i, lam) for i in range(k_int))
-    return max(0.0, min(1.0, 1.0 - le_prob))
-
-
-def _option_occurrence_probs(
-    sport: str,
-    active_texts: list[str],
-    adj_home: float,
-    adj_away: float,
-    mutually_exclusive: bool,
-    home_team: str = "",
-    away_team: str = "",
-    rho: float | None = None,
-    surreal_flags: list[bool] | None = None,
-) -> list[float]:
-    flags = surreal_flags if surreal_flags and len(surreal_flags) == len(active_texts) else [False] * len(active_texts)
-
-    if mutually_exclusive:
-        raw_probs = compute_sport_probabilities(
-            sport=sport,
-            home_strength=adj_home,
-            away_strength=adj_away,
-            num_options=len(active_texts),
-            rho=rho,
-        )
-        adjusted = [0.0 if is_surreal else float(p) for p, is_surreal in zip(raw_probs, flags)]
-        return normalize_probabilities(adjusted, mutually_exclusive=True)
-
-    market = _detect_market_type(active_texts)
-    eff_rho = -0.10 if rho is None else rho
-
-    if sport == "Labdarúgás":
-        base_1x2 = compute_sport_probabilities(
-            sport="Labdarúgás",
-            home_strength=adj_home,
-            away_strength=adj_away,
-            num_options=3,
-            rho=eff_rho,
-        )
-        p_h, p_d, p_v = base_1x2[0], base_1x2[1], base_1x2[2]
-    else:
-        base_2w = compute_sport_probabilities(
-            sport=sport,
-            home_strength=adj_home,
-            away_strength=adj_away,
-            num_options=2,
-            rho=eff_rho,
-        )
-        p_h, p_d, p_v = base_2w[0], 0.0, base_2w[1]
-
-    out: list[float] = []
-    total_expected = adj_home + adj_away
-    margin_diff = adj_home - adj_away
-
-    for idx, (txt, is_surreal) in enumerate(zip(active_texts, flags)):
-        if is_surreal:
-            out.append(0.0)
-            continue
-
-        low = _norm_text(txt)
-        side_detected = _detect_side_in_text(txt, home_team=home_team, away_team=away_team)
-        has_team_goal = any(k in low for k in ("gol", "lo", "szerez", "score")) and (
-            side_detected in ("home", "away")
-        )
-        if has_team_goal and sport == "Labdarúgás":
-            line = _parse_threshold(low)
-            if line is None:
-                line = 1.0
-            side = "away" if side_detected == "away" else "home"
-            if any(k in low for k in ("kevesebb", "alatt", "under", "nem lo")):
-                p = matrix_team_goals_prob(adj_home, adj_away, team=side, line=abs(line), at_least=False, rho=eff_rho)
-            else:
-                p = matrix_team_goals_prob(adj_home, adj_away, team=side, line=abs(line), at_least=True, rho=eff_rho)
-        elif market == "over_under" or any(k in low for k in ("over", "under", "tobb mint", "kevesebb mint", "felett", "alatt")):
-            line = _parse_threshold(low)
-            if line is None:
-                line = 2.5 if sport == "Labdarúgás" else 215.0
-            is_under = any(k in low for k in ("under", "kevesebb", "alatt"))
-            if sport == "Labdarúgás":
-                p = matrix_over_under_prob(adj_home, adj_away, line=abs(line), over=not is_under, rho=eff_rho)
-            else:
-                scale = 14.0
-                p_over = 1.0 / (1.0 + math.exp(-(total_expected - abs(line)) / max(0.1, scale)))
-                p = (1.0 - p_over) if is_under else p_over
-        elif market == "handicap" or any(k in low for k in ("hendikep", "handicap")):
-            line = _parse_threshold(low) or 0.0
-            side = "away" if side_detected == "away" else "home"
-            if sport == "Labdarúgás":
-                p = matrix_handicap_prob(adj_home, adj_away, line=line, side=side, rho=eff_rho)
-            else:
-                scale = 10.0
-                eff_margin = ((-margin_diff) + line) if side == "away" else (margin_diff + line)
-                p = 1.0 / (1.0 + math.exp(-eff_margin / max(0.1, scale)))
-        else:
-            if re.search(r"(?<!\w)(dontetlen|x|draw)(?!\w)", low):
-                p = p_d if sport == "Labdarúgás" else 0.0
-            elif side_detected == "home":
-                p = p_h
-            elif side_detected == "away":
-                p = p_v
-            elif any(k in low for k in ("nyer", "gyozelem", "win")):
-                p = p_h if idx == 0 else p_v
-            else:
-                p = p_h if idx == 0 else (p_v if idx == 1 else max(0.05, min(0.95, 0.5 + margin_diff * 0.06)))
-        out.append(max(0.0, min(1.0, float(p))))
-
-    return normalize_probabilities(out, mutually_exclusive=False)
-
-
-def _compute_data_confidence(
-    history_matches_used: int,
-    home_matches_used: int,
-    away_matches_used: int,
-    live_records_count: int,
-) -> float:
-    team_samples = min(home_matches_used, away_matches_used)
-    evidence_score = (
-        min(1.0, max(0, history_matches_used) / 30.0) * 0.35
-        + min(1.0, max(0, team_samples) / 8.0) * 0.45
-        + min(1.0, max(0, live_records_count) / 6.0) * 0.20
-    )
-    return round(max(0.0, min(1.0, evidence_score)), 4)
-
-
-def _compute_dynamic_model_weight(
-    history_matches_used: int,
-    home_matches_used: int,
-    away_matches_used: int,
-    live_records_count: int,
-) -> float:
-    evidence_score = _compute_data_confidence(
-        history_matches_used=history_matches_used,
-        home_matches_used=home_matches_used,
-        away_matches_used=away_matches_used,
-        live_records_count=live_records_count,
-    )
-    weight = 0.32 - (0.08 * evidence_score)
-    return round(max(0.20, min(0.35, weight)), 4)
-
-
-def _blend_with_llm_estimates(
-    model_probs: list[float],
+def _llm_driven_probabilities(
     raw_llm_pcts: object,
+    surreal_flags: list[bool],
     mutually_exclusive: bool,
-    model_weight: float = 0.28,
-    max_llm_shift: float = 0.45,
-    delta_home: float = 0.0,
-    delta_away: float = 0.0,
-    active_texts: list[str] | None = None,
-    home_team: str = "",
-    away_team: str = "",
-    data_confidence: float = 0.0,
-    surreal_flags: list[bool] | None = None,
-) -> list[float]:
-    flags = surreal_flags if surreal_flags and len(surreal_flags) == len(model_probs) else [False] * len(model_probs)
+) -> list[float] | None:
+    if not isinstance(raw_llm_pcts, list) or len(raw_llm_pcts) != len(surreal_flags):
+        return None
 
-    if not isinstance(raw_llm_pcts, list) or len(raw_llm_pcts) != len(model_probs):
-        forced = [0.0 if s else float(mp) for mp, s in zip(model_probs, flags)]
-        return normalize_probabilities(forced, mutually_exclusive=mutually_exclusive)
-
-    llm_probs: list[float] = []
-    for item, is_surreal in zip(raw_llm_pcts, flags):
+    probs: list[float] = []
+    for item, is_surreal in zip(raw_llm_pcts, surreal_flags):
         if is_surreal:
-            llm_probs.append(0.0)
+            probs.append(0.0)
             continue
         try:
             val = float(item)
             if val > 1.0:
                 val = val / 100.0
-            llm_probs.append(max(0.0, min(1.0, val)))
+            probs.append(max(0.0, min(1.0, val)))
         except Exception:
-            forced = [0.0 if s else float(mp) for mp, s in zip(model_probs, flags)]
-            return normalize_probabilities(forced, mutually_exclusive=mutually_exclusive)
+            return None
 
-    if mutually_exclusive:
-        llm_sum = sum(llm_probs)
-        if llm_sum > 0:
-            llm_probs = [p / llm_sum for p in llm_probs]
-
-    w_model = max(0.20, min(0.45, float(model_weight)))
-    w_llm = 1.0 - w_model
-    cap = max(0.20, min(0.75, float(max_llm_shift)))
-
-    net_margin_shift = float(delta_home) - float(delta_away)
-    texts = active_texts or [""] * len(model_probs)
-
-    blended: list[float] = []
-    for mp, lp, txt, is_surreal in zip(model_probs, llm_probs, texts, flags):
-        if is_surreal:
-            blended.append(0.0)
-            continue
-
-        side = _detect_side_in_text(txt, home_team=home_team, away_team=away_team)
-        dir_hint = 0.0
-        if side == "home":
-            dir_hint = 1.0 if net_margin_shift >= 0 else -1.0
-        elif side == "away":
-            dir_hint = -1.0 if net_margin_shift >= 0 else 1.0
-
-        adjusted_lp = lp
-        if abs(net_margin_shift) > 1e-6 and dir_hint != 0.0:
-            smooth_nudging = max(-0.10, min(0.10, net_margin_shift * 0.06 * dir_hint))
-            adjusted_lp = max(0.0, min(1.0, lp + smooth_nudging))
-
-        raw_mix = w_model * mp + w_llm * adjusted_lp
-        clamped_mix = max(mp - cap, min(mp + cap, raw_mix))
-        blended.append(max(0.0, min(1.0, clamped_mix)))
-
-    return normalize_probabilities(blended, mutually_exclusive=mutually_exclusive)
+    return normalize_probabilities(probs, mutually_exclusive=mutually_exclusive)
 
 
-def _align_summary_with_probabilities(
-    client: Groq,
-    model_name: str,
-    temperature: float,
-    sport: str,
-    active_texts: list[str],
-    final_probs: list[float],
-    initial_summary: str,
-    adj_home: float,
-    adj_away: float,
-    home_team: str = "",
-    away_team: str = "",
-    surreal_flags: list[bool] | None = None,
-) -> str:
-    flags = surreal_flags if surreal_flags and len(surreal_flags) == len(active_texts) else [False] * len(active_texts)
-    prob_lines = [
-        f"- {opt}: {round(p * 100.0, 1)} %{' [SZÜRREÁLIS / IRREÁLIS]' if is_surreal else ''}"
-        for opt, p, is_surreal in zip(active_texts, final_probs, flags)
-    ]
-    prompt = f"""
-Sportág: {sport}
-Hazai csapat (home_team): {home_team or "nincs megadva"}
-Vendég csapat (away_team): {away_team or "nincs megadva"}
-Módosított alapmutatók: hazai={adj_home}, vendég={adj_away}
-Kiszámolt végleges valószínűségek:
-{chr(10).join(prob_lines)}
-
-Eredeti elemzés:
-{initial_summary}
-
-Feladat: Írd át vagy finomítsd úgy az elemzést (1-3 mondatban, magyarul), hogy teljes összhangban legyen a fenti végleges százalékokkal, ne cserélje fel a hazai és a vendég csapatot, és ha van szürreális/irreális opció, egyértelműen mondja ki, hogy sportági szempontból irreális és 0% esélyű. Ne írjon ellentmondó következtetést a százalékokhoz képest.
-Válaszolj pontosan ilyen JSON formátumban:
-{{
-  "elemzes": "összehangolt rövid összefoglaló"
-}}
-"""
-    try:
-        resp = client.chat.completions.create(
-            model=model_name,
-            temperature=max(0.0, min(1.0, float(temperature))),
-            max_tokens=300,
-            response_format={"type": "json_object"},
-            messages=[
-                {
-                    "role": "system",
-                    "content": "Olyan sportelemző vagy, aki az elemzés szövegét szigorúan összhangban tartja a kiszámolt százalékos valószínűségekkel, felismeri a szürreális sporteseményeket, és pontosan megkülönbözteti a hazai és a vendég csapatot. Csak JSON-t adj vissza.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-        )
-        data = json.loads(resp.choices[0].message.content or "{}")
-        aligned = str(data.get("elemzes", "")).strip()
-        return aligned or initial_summary
-    except Exception:
-        return initial_summary
-
-
-def extract_hybrid_adjustments(
+def extract_llm_estimation(
     sport: str,
     active_texts: list[str],
     base_home_metric: float,
@@ -501,9 +209,7 @@ def extract_hybrid_adjustments(
     mutually_exclusive: bool = False,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
-    temperature: float = 0.1,
-    has_numeric_context_shift: bool = False,
-    data_confidence: float = 0.0,
+    temperature: float = 0.25,
 ) -> tuple[float, float, str, dict[str, float], list[float] | None, list[bool]]:
     ctx = normalize_match_context(match_context)
     db_lines = _format_db_recent_matches(
@@ -517,13 +223,10 @@ def extract_hybrid_adjustments(
         away_team=away_team,
     )
     web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
-    delta_scale = 0.90 if has_numeric_context_shift else 1.0
-    max_delta = (0.75 if sport == "Labdarúgás" else 9.0) * delta_scale
-    factor_cap = (0.20 if sport == "Labdarúgás" else 2.5) * delta_scale
     safe_temp = max(0.0, min(1.5, float(temperature)))
     mode_label = "Kölcsönösen kizáró (összegük 100%)" if mutually_exclusive else "Önálló opciók"
     indexed_options = "\n".join(f"{i + 1}. {opt}" for i, opt in enumerate(active_texts))
-    default_surreal = _heuristic_surreal_flags(sport, active_texts)
+    default_surreal = [False] * len(active_texts)
 
     prompt = f"""
 Aktuális pontos idő: {time_ctx["iso_local"]} (Dátum: {time_ctx["date_local"]}, Idő: {time_ctx["time_local"]})
@@ -534,17 +237,16 @@ Párosítás: Hazai={home_team or "Hazai"} vs Vendég={away_team or "Vendég"}
 Piaci mód: {mode_label}
 Opciók:
 {indexed_options}
-Alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
-Adat-megbízhatóság (0.0-1.0): {round(data_confidence, 3)}
+Tájékoztató alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
 
-Rendszerezett előző 10 meccs adatok (helyi adatbázis - load_recent_matches):
+Rendszerezett előző 10 meccs adatok (helyi adatbázis):
 {chr(10).join(db_lines) if db_lines else "- Nincs releváns helyi adatbázis-bejegyzés."}
 
-Rendszerezett előző 10 meccs / eredmény adatok (webes források - web_records):
+Rendszerezett előző 10 meccs / eredmény adatok (webes források):
 {chr(10).join(web_match_lines) if web_match_lines else "- Nincs külön kinyert webes meccs-sor."}
 
 Kötelezően értékelendő meccs előtti és környezeti tényezők:
-1. Forma és pszichés állapot: {ctx["forma_es_psziches_allapot"] or "A fenti rendszerezett előző 10 meccs adatok és a külső források alapján értékeld."}
+1. Forma és pszichés állapot: {ctx["forma_es_psziches_allapot"] or "A fenti adatok és külső források alapján értékeld."}
 2. Naptár, utazás és pihenőidő: {ctx["naptar_utazas_pihenoido"] or "Az internetes források alapján értékeld."}
 3. Edzői taktika és rotáció: {ctx["edzoi_taktika_rotacio"] or "Az internetes források alapján értékeld."}
 4. Öltözői és klubon belüli háttér: {ctx["oltozoi_es_klub_hatter"] or "Az internetes források alapján értékeld."}
@@ -555,9 +257,9 @@ Internetről beolvasott nyers források:
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
 Feladat:
-- Vizsgáld meg minden egyes opciót, hogy sportági szempontból szürreális/irreális-e (például több tucat vagy több száz/tízezer gól/pont egy meccsen, fizikai/sportági képtelenség). Ha egy opció szürreális, a `szurrealis_opciok` listában az adott indexnél `true` legyen, és a `becsult_szazalek` listában `0.0` szerepeljen hozzá.
-- Használd a rendszerezett előző 10 meccs sorokat és a 6 tényezőt a `home_delta` és `away_delta` meghatározásához (legfeljebb ±{round(max_delta, 4)}). A `home_delta` a hazai csapatra ({home_team or "Hazai"}), az `away_delta` a vendég csapatra ({away_team or "Vendég"}) vonatkozzon.
-- Add meg a reális opciókra a saját becslésedet a `becsult_szazalek` listában (pontosan {len(active_texts)} elemű tömb, {mode_label}), és adj rövid összefoglalót.
+- Te becslöd meg közvetlenül az egyes opciók százalékos esélyét (`becsult_szazalek`, pontosan {len(active_texts)} szám 0.0 és 100.0 között, {mode_label}). Ne egy sablonos képletből indulj ki, hanem mérlegeld a csapatok erejét, a sportág realitásait, az opció pontos megfogalmazását és a rendelkezésre álló tényezőket.
+- Ha egy opció a sportágban szürreális vagy irreális (például túl magas gól-/pontszám vagy sportágilag lehetetlen kimenetel), jelöld `true`-nak a `szurrealis_opciok` listában az adott indexnél, és a `becsult_szazalek` listában `0.0` szerepeljen hozzá.
+- Add meg a becsült `home_delta` és `away_delta` értékeket is, valamint egy 1-3 mondatos, összhangban lévő magyar elemzést.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "szurrealis_opciok": [false],
@@ -571,7 +273,7 @@ Válaszolj pontosan ilyen JSON formátumban:
   }},
   "home_delta": 0.0,
   "away_delta": 0.0,
-  "becsult_szazalek": [50.0],
+  "becsult_szazalek": [25.0],
   "elemzes": "rövid indoklás"
 }}
 """
@@ -580,22 +282,20 @@ Válaszolj pontosan ilyen JSON formátumban:
         resp = client.chat.completions.create(
             model=model_name,
             temperature=safe_temp,
-            max_tokens=700,
+            max_tokens=750,
             response_format={"type": "json_object"},
             messages=[
                 {
                     "role": "system",
-                    "content": "Strukturált sportelemző vagy, aki felismeri a szürreális/irreális sporteseményeket, pontosan megkülönbözteti a hazai és vendég csapatot, és alapos, önálló becslést ad. Csak JSON-t adj vissza.",
+                    "content": "Önálló sportelemző és valószínűség-becslő vagy. Közvetlenül te határozod meg az opciók százalékos esélyeit a sportági realitások, a csapatok, a meccs-előzmények és a környezeti tényezők alapján, felismerve a szürreális opciókat. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
         )
         data = json.loads(resp.choices[0].message.content or "{}")
         raw_surreal = data.get("szurrealis_opciok")
-        surreal_flags: list[bool] = []
         if isinstance(raw_surreal, list) and len(raw_surreal) == len(active_texts):
-            for item, h_flag in zip(raw_surreal, default_surreal):
-                surreal_flags.append(bool(item) or bool(h_flag))
+            surreal_flags = [bool(item) for item in raw_surreal]
         else:
             surreal_flags = list(default_surreal)
 
@@ -604,24 +304,22 @@ Válaszolj pontosan ilyen JSON formátumban:
         for key in CONTEXT_KEYS:
             val = raw_factors.get(key, 0.0)
             try:
-                fval = max(-factor_cap, min(factor_cap, float(val or 0.0)))
+                fval = float(val or 0.0)
             except Exception:
                 fval = 0.0
             factor_impacts[key] = round(fval, 4)
 
-        net_from_factors = sum(factor_impacts.values())
-        if "home_delta" in data and data.get("home_delta") is not None:
-            h_delta = max(-max_delta, min(max_delta, float(data.get("home_delta") or 0.0)))
-        else:
-            h_delta = max(-max_delta, min(max_delta, net_from_factors * 0.6))
-
-        if "away_delta" in data and data.get("away_delta") is not None:
-            a_delta = max(-max_delta, min(max_delta, float(data.get("away_delta") or 0.0)))
-        else:
-            a_delta = max(-max_delta, min(max_delta, -net_from_factors * 0.4))
+        try:
+            h_delta = float(data.get("home_delta") or 0.0)
+        except Exception:
+            h_delta = 0.0
+        try:
+            a_delta = float(data.get("away_delta") or 0.0)
+        except Exception:
+            a_delta = 0.0
 
         min_floor = 0.20 if sport == "Labdarúgás" else 20.0
-        summary = str(data.get("elemzes", "")).strip() or "Modellalapú és LLM-támogatott becslés az elérhető adatok alapján."
+        summary = str(data.get("elemzes", "")).strip() or "Az AI becslése alapján készült összefoglaló."
         raw_pcts = data.get("becsult_szazalek")
         return (
             max(min_floor, round(base_home_metric + h_delta, 4)),
@@ -636,7 +334,7 @@ Válaszolj pontosan ilyen JSON formátumban:
         return (
             base_home_metric,
             base_away_metric,
-            f"Alapmodell aktív (LLM-módosító kihagyva: {type(e).__name__}).",
+            f"Az AI-becslés nem volt elérhető ({type(e).__name__}).",
             empty_impacts,
             None,
             default_surreal,
@@ -655,7 +353,7 @@ def estimate_options_with_ai(
     as_of_date: str | None = None,
     api_key: str | None = None,
     model_name: str = "qwen/qwen3.8-27b",
-    temperature: float = 0.1,
+    temperature: float = 0.25,
     feed_urls: list[str] | None = None,
 ) -> tuple[list[float | None], str, dict[str, object]]:
     time_ctx = get_current_time_context()
@@ -697,7 +395,6 @@ def estimate_options_with_ai(
         away_metric=resolved_away,
         match_context=norm_ctx,
     )
-    has_num_shift = any(abs(v) > 1e-9 for v in numeric_ctx_deltas.values())
 
     if not valid_items:
         base_msg = (
@@ -718,7 +415,6 @@ def estimate_options_with_ai(
             "away_matches_used": strength_info.get("away_matches_used", 0),
             "missing_both_teams": missing_both_teams,
             "ignored_options_count": ignored_count,
-            "data_confidence": 0.0,
         }
 
     active_texts = [text for _, text in valid_items]
@@ -739,19 +435,7 @@ def estimate_options_with_ai(
         feed_urls=feed_urls,
     )
 
-    hist_used = int(strength_info.get("matches_used", 0) or 0)
-    home_used = int(strength_info.get("home_matches_used", 0) or 0)
-    away_used = int(strength_info.get("away_matches_used", 0) or 0)
-    live_cnt = len(web_records)
-
-    data_confidence = _compute_data_confidence(
-        history_matches_used=hist_used,
-        home_matches_used=home_used,
-        away_matches_used=away_used,
-        live_records_count=live_cnt,
-    )
-
-    adj_home, adj_away, summary, factor_impacts, raw_llm_pcts, surreal_flags = extract_hybrid_adjustments(
+    adj_home, adj_away, summary, factor_impacts, raw_llm_pcts, surreal_flags = extract_llm_estimation(
         sport=sport,
         active_texts=active_texts,
         base_home_metric=num_home,
@@ -766,67 +450,26 @@ def estimate_options_with_ai(
         api_key=api_key,
         model_name=model_name,
         temperature=temperature,
-        has_numeric_context_shift=has_num_shift,
-        data_confidence=data_confidence,
     )
 
-    model_probs = _option_occurrence_probs(
-        sport=sport,
-        active_texts=active_texts,
-        adj_home=adj_home,
-        adj_away=adj_away,
-        mutually_exclusive=mutually_exclusive,
-        home_team=home_team,
-        away_team=away_team,
-        surreal_flags=surreal_flags,
-    )
-
-    model_weight = _compute_dynamic_model_weight(
-        history_matches_used=hist_used,
-        home_matches_used=home_used,
-        away_matches_used=away_used,
-        live_records_count=live_cnt,
-    )
-
-    final_probs = _blend_with_llm_estimates(
-        model_probs=model_probs,
+    llm_probs = _llm_driven_probabilities(
         raw_llm_pcts=raw_llm_pcts,
-        mutually_exclusive=mutually_exclusive,
-        model_weight=model_weight,
-        max_llm_shift=0.45,
-        delta_home=adj_home - num_home,
-        delta_away=adj_away - num_away,
-        active_texts=active_texts,
-        home_team=home_team,
-        away_team=away_team,
-        data_confidence=data_confidence,
         surreal_flags=surreal_flags,
+        mutually_exclusive=mutually_exclusive,
     )
 
-    try:
-        client = get_groq_client(api_key=api_key)
-        summary = _align_summary_with_probabilities(
-            client=client,
-            model_name=model_name,
-            temperature=temperature,
-            sport=sport,
-            active_texts=active_texts,
-            final_probs=final_probs,
-            initial_summary=summary,
-            adj_home=adj_home,
-            adj_away=adj_away,
-            home_team=home_team,
-            away_team=away_team,
-            surreal_flags=surreal_flags,
-        )
-    except Exception:
-        pass
+    if llm_probs is None:
+        final_probs = [0.0 if s else 0.0 for s in surreal_flags]
+        if not summary.startswith("Az AI-becslés"):
+            summary = "Az AI nem adott érvényes százalékos becslést az opciókra."
+    else:
+        final_probs = llm_probs
 
     for note in (invalid_opt_note, missing_team_note):
         if note and note.strip() not in summary:
             summary = f"{summary.rstrip()}{note}".strip()
 
-    for pos, (orig_idx, is_surreal) in enumerate(( (idx, surreal_flags[p]) for p, (idx, _) in enumerate(valid_items) )):
+    for pos, (orig_idx, is_surreal) in enumerate(((idx, surreal_flags[p]) for p, (idx, _) in enumerate(valid_items))):
         result[orig_idx] = 0.0 if is_surreal else round(final_probs[pos] * 100.0, 1)
 
     combined_factors = {
@@ -842,13 +485,11 @@ def estimate_options_with_ai(
         "checked_at": time_ctx["iso_local"],
         "match_context": norm_ctx,
         "tenyezo_hatasok": combined_factors,
-        "live_records_count": live_cnt,
+        "live_records_count": len(web_records),
         "db_recent_matches_count": len(db_recent_matches),
-        "history_matches_used": hist_used,
-        "home_matches_used": home_used,
-        "away_matches_used": away_used,
-        "model_weight": model_weight,
-        "data_confidence": data_confidence,
+        "history_matches_used": strength_info["matches_used"],
+        "home_matches_used": strength_info.get("home_matches_used", 0),
+        "away_matches_used": strength_info.get("away_matches_used", 0),
         "missing_both_teams": missing_both_teams,
         "ignored_options_count": ignored_count,
         "surreal_options": surreal_flags,
