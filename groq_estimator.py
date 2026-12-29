@@ -109,29 +109,27 @@ def _format_db_recent_matches(
     away_team: str = "",
 ) -> list[str]:
     lines: list[str] = []
-    for m in recent_matches[:10]:
+    for m in recent_matches[:6]:
         dt = str(m.get("match_date", "") or "").strip()
         ht = str(m.get("home_team", "") or "").strip()
         at = str(m.get("away_team", "") or "").strip()
         hm = m.get("home_metric", "")
         am = m.get("away_metric", "")
-        form_txt = str(m.get("form_summary", "") or "").strip()
+        form_txt = str(m.get("form_summary", "") or "").strip()[:80]
         side_tags: list[str] = []
         if home_team.strip():
             if _contains_team_name(ht, home_team):
-                side_tags.append("Hazai csapat hazaiként")
+                side_tags.append("H hazai")
             elif _contains_team_name(at, home_team):
-                side_tags.append("Hazai csapat vendégként")
+                side_tags.append("H vendég")
         if away_team.strip():
             if _contains_team_name(ht, away_team):
-                side_tags.append("Vendég csapat hazaiként")
+                side_tags.append("V hazai")
             elif _contains_team_name(at, away_team):
-                side_tags.append("Vendég csapat vendégként")
+                side_tags.append("V vendég")
         side_tag = f" [{' | '.join(side_tags)}]" if side_tags else ""
-        extra = f" | Forma: {form_txt}" if form_txt else ""
-        lines.append(
-            f"- Dátum: {dt or 'ismeretlen'} | Hazai: {ht} - Vendég: {at} | Eredmény/mutató: {hm} - {am}{side_tag}{extra}"
-        )
+        extra = f" | {form_txt}" if form_txt else ""
+        lines.append(f"- {dt or '?'}: {ht} - {at} ({hm}-{am}){side_tag}{extra}")
     return lines
 
 
@@ -141,10 +139,9 @@ def _format_web_recent_matches(
     away_team: str = "",
 ) -> list[str]:
     lines: list[str] = []
-    for r in web_records[:10]:
-        dt = str(r.get("timestamp", "") or "").strip()
-        src = str(r.get("source", "") or "").strip()
-        txt = str(r.get("text", "") or "").strip()
+    for r in web_records[:5]:
+        src = re.sub(r"\s+", " ", str(r.get("source", "") or "").strip())[:45]
+        txt = re.sub(r"\s+", " ", str(r.get("text", "") or "").strip())
         score_match = re.search(
             r"\b([A-Za-zÁÉÍÓÖŐÚÜŰ0-9 .'-]{2,28}?)\s+(\d{1,3})\s*[-:]\s*(\d{1,3})\s+([A-Za-zÁÉÍÓÖŐÚÜŰ0-9 .'-]{2,28})\b",
             txt,
@@ -158,16 +155,12 @@ def _format_web_recent_matches(
             )
             role_note = ""
             if _contains_team_name(t1, home_team) or _contains_team_name(t2, away_team):
-                role_note = " [Hazai/Vendég sorrend egyezik]"
+                role_note = " [ok]"
             elif _contains_team_name(t2, home_team) or _contains_team_name(t1, away_team):
-                role_note = " [Fordított sorrend a találatban]"
-            lines.append(
-                f"- Dátum: {dt or 'forrás szerint'} | {t1} vs {t2} | Eredmény: {s1}-{s2}{role_note} | Forrás: {src}"
-            )
+                role_note = " [fordított]"
+            lines.append(f"- {t1} vs {t2}: {s1}-{s2}{role_note} ({src})")
         else:
-            lines.append(
-                f"- Dátum: {dt or 'forrás szerint'} | Forrás: {src} | Részlet: {txt[:220]}"
-            )
+            lines.append(f"- ({src}) {txt[:140]}")
     return lines
 
 
@@ -222,72 +215,55 @@ def extract_llm_estimation(
         home_team=home_team,
         away_team=away_team,
     )
-    web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
+    web_lines = [
+        f"[{re.sub(r'\\s+', ' ', str(r.get('source', '')))[:40]}] {re.sub(r'\\s+', ' ', str(r.get('text', '')))[:180]}"
+        for r in web_records[:4]
+    ]
     safe_temp = max(0.0, min(1.5, float(temperature)))
-    mode_label = "Kölcsönösen kizáró (összegük 100%)" if mutually_exclusive else "Önálló opciók"
-    indexed_options = "\n".join(f"{i + 1}. {opt}" for i, opt in enumerate(active_texts))
+    mode_label = "Kölcsönösen kizáró (összeg 100%)" if mutually_exclusive else "Önálló opciók"
+    indexed_options = "\n".join(f"{i + 1}. {opt[:100]}" for i, opt in enumerate(active_texts))
     default_surreal = [False] * len(active_texts)
 
+    ctx_lines = [
+        f"- {k}: {v[:100]}"
+        for k, v in ctx.items()
+        if v
+    ]
+
     prompt = f"""
-Aktuális pontos idő: {time_ctx["iso_local"]} (Dátum: {time_ctx["date_local"]}, Idő: {time_ctx["time_local"]})
-Sportág: {sport}
-Hazai csapat (home_team): {home_team or "Hazai"}
-Vendég csapat (away_team): {away_team or "Vendég"}
-Párosítás: Hazai={home_team or "Hazai"} vs Vendég={away_team or "Vendég"}
-Piaci mód: {mode_label}
+Idő: {time_ctx["date_local"]} | Sport: {sport}
+Hazai: {home_team or "Hazai"} | Vendég: {away_team or "Vendég"}
+Mód: {mode_label} | Alap: {base_home_metric} / {base_away_metric}
 Opciók:
 {indexed_options}
-Tájékoztató alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
 
-Rendszerezett előző 10 meccs adatok (helyi adatbázis):
-{chr(10).join(db_lines) if db_lines else "- Nincs releváns helyi adatbázis-bejegyzés."}
+DB előzmények:
+{chr(10).join(db_lines) if db_lines else "- nincs"}
 
-Rendszerezett előző 10 meccs / eredmény adatok (webes források):
-{chr(10).join(web_match_lines) if web_match_lines else "- Nincs külön kinyert webes meccs-sor."}
+Webes eredmények/hírek:
+{chr(10).join(web_match_lines) if web_match_lines else "- nincs"}
 
-Kötelezően értékelendő meccs előtti és környezeti tényezők:
-1. Forma és pszichés állapot: {ctx["forma_es_psziches_allapot"] or "A fenti adatok és külső források alapján értékeld."}
-2. Naptár, utazás és pihenőidő: {ctx["naptar_utazas_pihenoido"] or "Az internetes források alapján értékeld."}
-3. Edzői taktika és rotáció: {ctx["edzoi_taktika_rotacio"] or "Az internetes források alapján értékeld."}
-4. Öltözői és klubon belüli háttér: {ctx["oltozoi_es_klub_hatter"] or "Az internetes források alapján értékeld."}
-5. Helyszín, pálya és környezet: {ctx["helyszin_palya_kornyezet"] or "Az internetes források alapján értékeld."}
-6. Játékvezetői stílus: {ctx["jatekvezetoi_stilus"] or "Az internetes források alapján értékeld."}
+Webes kivonatok:
+{chr(10).join(web_lines) if web_lines else "- nincs"}
 
-Internetről beolvasott nyers források:
-{chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
+Megadott tényezők:
+{chr(10).join(ctx_lines) if ctx_lines else "- nincs külön megadva, értékeld a 6 tényezőt (forma, naptár, taktika, öltöző, helyszín, bíró) a források alapján."}
 
-Feladat:
-- Te becslöd meg közvetlenül az egyes opciók százalékos esélyét (`becsult_szazalek`, pontosan {len(active_texts)} szám 0.0 és 100.0 között, {mode_label}). Ne egy sablonos képletből indulj ki, hanem mérlegeld a csapatok erejét, a sportág realitásait, az opció pontos megfogalmazását és a rendelkezésre álló tényezőket.
-- Ha egy opció a sportágban szürreális vagy irreális (például túl magas gól-/pontszám vagy sportágilag lehetetlen kimenetel), jelöld `true`-nak a `szurrealis_opciok` listában az adott indexnél, és a `becsult_szazalek` listában `0.0` szerepeljen hozzá.
-- Add meg a becsült `home_delta` és `away_delta` értékeket is, valamint egy 1-3 mondatos, összhangban lévő magyar elemzést.
-Válaszolj pontosan ilyen JSON formátumban:
-{{
-  "szurrealis_opciok": [false],
-  "tenyezo_hatasok": {{
-    "forma_es_psziches_allapot": 0.0,
-    "naptar_utazas_pihenoido": 0.0,
-    "edzoi_taktika_rotacio": 0.0,
-    "oltozoi_es_klub_hatter": 0.0,
-    "helyszin_palya_kornyezet": 0.0,
-    "jatekvezetoi_stilus": 0.0
-  }},
-  "home_delta": 0.0,
-  "away_delta": 0.0,
-  "becsult_szazalek": [25.0],
-  "elemzes": "rövid indoklás"
-}}
+Feladat: Becsüld meg közvetlenül az opciók százalékát (`becsult_szazalek`, {len(active_texts)} db szám 0.0-100.0). Ha egy opció sportágilag szürreális/irreális, `szurrealis_opciok` adott eleme legyen `true` és a százaléka `0.0`. Adj `home_delta`, `away_delta`, `tenyezo_hatasok` és 1-3 mondatos `elemzes` mezőt.
+JSON:
+{{"szurrealis_opciok":[false],"tenyezo_hatasok":{{"forma_es_psziches_allapot":0.0,"naptar_utazas_pihenoido":0.0,"edzoi_taktika_rotacio":0.0,"oltozoi_es_klub_hatter":0.0,"helyszin_palya_kornyezet":0.0,"jatekvezetoi_stilus":0.0}},"home_delta":0.0,"away_delta":0.0,"becsult_szazalek":[25.0],"elemzes":"rövid összefoglaló"}}
 """
     try:
         client = get_groq_client(api_key=api_key)
         resp = client.chat.completions.create(
             model=model_name,
             temperature=safe_temp,
-            max_tokens=750,
+            max_tokens=550,
             response_format={"type": "json_object"},
             messages=[
                 {
                     "role": "system",
-                    "content": "Önálló sportelemző és valószínűség-becslő vagy. Közvetlenül te határozod meg az opciók százalékos esélyeit a sportági realitások, a csapatok, a meccs-előzmények és a környezeti tényezők alapján, felismerve a szürreális opciókat. Csak JSON-t adj vissza.",
+                    "content": "Tömör, önálló sportelemző vagy. Közvetlenül becsülöd az opciók esélyét, felismered a szürreális opciókat, és nem cseréled fel a hazai és vendég csapatot. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -433,7 +409,7 @@ def estimate_options_with_ai(
         sport=sport,
         options=[home_team.strip(), away_team.strip()] + active_texts,
         days_lookback=90,
-        limit=10,
+        limit=6,
         as_of_date=eff_date,
     )
     web_records = search_structured_web(
@@ -441,7 +417,7 @@ def estimate_options_with_ai(
         sport=sport,
         as_of_date=eff_date,
         as_of_iso=time_ctx["iso_local"],
-        max_results=10,
+        max_results=5,
         feed_urls=feed_urls,
     )
 
