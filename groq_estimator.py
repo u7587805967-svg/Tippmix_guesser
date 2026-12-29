@@ -2,6 +2,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from datetime import datetime, timezone
 import streamlit as st
 from groq import Groq
@@ -27,6 +28,35 @@ CONTEXT_KEYS = (
     "helyszin_palya_kornyezet",
     "jatekvezetoi_stilus",
 )
+
+
+def _norm_text(value: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(value or "").strip().lower())
+    decomposed = unicodedata.normalize("NFKD", cleaned)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _contains_team_name(text: str, team_name: str) -> bool:
+    t_norm = _norm_text(team_name)
+    s_norm = _norm_text(text)
+    if len(t_norm) < 2 or not s_norm:
+        return False
+    return bool(re.search(rf"(?<!\w){re.escape(t_norm)}(?!\w)", s_norm))
+
+
+def _detect_side_in_text(text: str, home_team: str = "", away_team: str = "") -> str | None:
+    low = _norm_text(text)
+    has_home_name = _contains_team_name(text, home_team)
+    has_away_name = _contains_team_name(text, away_team)
+    if has_home_name and not has_away_name:
+        return "home"
+    if has_away_name and not has_home_name:
+        return "away"
+    if re.search(r"(?<!\w)(hazai|home|1)(?!\w)", low):
+        return "home"
+    if re.search(r"(?<!\w)(vendeg|away|2)(?!\w)", low):
+        return "away"
+    return None
 
 
 def get_current_time_context() -> dict[str, str]:
@@ -67,8 +97,6 @@ def _format_db_recent_matches(
     home_team: str = "",
     away_team: str = "",
 ) -> list[str]:
-    h_low = home_team.strip().lower()
-    a_low = away_team.strip().lower()
     lines: list[str] = []
     for m in recent_matches[:10]:
         dt = str(m.get("match_date", "") or "").strip()
@@ -77,23 +105,30 @@ def _format_db_recent_matches(
         hm = m.get("home_metric", "")
         am = m.get("away_metric", "")
         form_txt = str(m.get("form_summary", "") or "").strip()
-        side_tag = ""
-        if h_low and h_low in ht.lower():
-            side_tag = " [Hazai csapat]"
-        elif h_low and h_low in at.lower():
-            side_tag = " [Hazai csapat - vendégként]"
-        elif a_low and a_low in ht.lower():
-            side_tag = " [Vendég csapat - hazaiként]"
-        elif a_low and a_low in at.lower():
-            side_tag = " [Vendég csapat]"
+        side_tags: list[str] = []
+        if home_team.strip():
+            if _contains_team_name(ht, home_team):
+                side_tags.append("Hazai csapat hazaiként")
+            elif _contains_team_name(at, home_team):
+                side_tags.append("Hazai csapat vendégként")
+        if away_team.strip():
+            if _contains_team_name(ht, away_team):
+                side_tags.append("Vendég csapat hazaiként")
+            elif _contains_team_name(at, away_team):
+                side_tags.append("Vendég csapat vendégként")
+        side_tag = f" [{' | '.join(side_tags)}]" if side_tags else ""
         extra = f" | Forma: {form_txt}" if form_txt else ""
         lines.append(
-            f"- Dátum: {dt or 'ismeretlen'} | {ht} - {at} | Eredmény/mutató: {hm} - {am}{side_tag}{extra}"
+            f"- Dátum: {dt or 'ismeretlen'} | Hazai: {ht} - Vendég: {at} | Eredmény/mutató: {hm} - {am}{side_tag}{extra}"
         )
     return lines
 
 
-def _format_web_recent_matches(web_records: list[dict]) -> list[str]:
+def _format_web_recent_matches(
+    web_records: list[dict],
+    home_team: str = "",
+    away_team: str = "",
+) -> list[str]:
     lines: list[str] = []
     for r in web_records[:10]:
         dt = str(r.get("timestamp", "") or "").strip()
@@ -110,8 +145,13 @@ def _format_web_recent_matches(web_records: list[dict]) -> list[str]:
                 score_match.group(3).strip(),
                 score_match.group(4).strip(),
             )
+            role_note = ""
+            if _contains_team_name(t1, home_team) or _contains_team_name(t2, away_team):
+                role_note = " [Hazai/Vendég sorrend egyezik]"
+            elif _contains_team_name(t2, home_team) or _contains_team_name(t1, away_team):
+                role_note = " [Fordított sorrend a találatban]"
             lines.append(
-                f"- Dátum: {dt or 'forrás szerint'} | Ellenfél/párosítás: {t1} vs {t2} | Eredmény: {s1}-{s2} | Forrás: {src}"
+                f"- Dátum: {dt or 'forrás szerint'} | {t1} vs {t2} | Eredmény: {s1}-{s2}{role_note} | Forrás: {src}"
             )
         else:
             lines.append(
@@ -121,10 +161,10 @@ def _format_web_recent_matches(web_records: list[dict]) -> list[str]:
 
 
 def _detect_market_type(active_texts: list[str]) -> str:
-    joined = " ".join(active_texts).lower()
-    if any(k in joined for k in ("döntetlen", "x", "draw", "1x2")):
+    joined = " ".join(_norm_text(t) for t in active_texts)
+    if re.search(r"(?<!\w)(dontetlen|x|draw|1x2)(?!\w)", joined):
         return "1x2"
-    if any(k in joined for k in ("over", "under", "több mint", "kevesebb mint", "felett", "alatt", "összes gól", "összes pont")):
+    if any(k in joined for k in ("over", "under", "tobb mint", "kevesebb mint", "felett", "alatt", "osszes gol", "osszes pont")):
         return "over_under"
     if any(k in joined for k in ("hendikep", "handicap")):
         return "handicap"
@@ -192,29 +232,23 @@ def _option_occurrence_probs(
     out: list[float] = []
     total_expected = adj_home + adj_away
     margin_diff = adj_home - adj_away
-    h_low = home_team.strip().lower()
-    a_low = away_team.strip().lower()
 
     for idx, txt in enumerate(active_texts):
-        low = txt.lower()
-        has_team_goal = any(k in low for k in ("gól", "gol", "lő", "lo", "szerez", "score")) and (
-            any(k in low for k in ("hazai", "vendég", "vendeg", "home", "away"))
-            or (h_low and h_low in low)
-            or (a_low and a_low in low)
+        low = _norm_text(txt)
+        side_detected = _detect_side_in_text(txt, home_team=home_team, away_team=away_team)
+        has_team_goal = any(k in low for k in ("gol", "lo", "szerez", "score")) and (
+            side_detected in ("home", "away")
         )
         if has_team_goal and sport == "Labdarúgás":
             line = _parse_threshold(low)
             if line is None:
                 line = 1.0
-            is_away = any(k in low for k in ("vendég", "vendeg", "away")) or (
-                a_low and a_low in low and not (h_low and h_low in low)
-            )
-            side = "away" if is_away else "home"
-            if any(k in low for k in ("kevesebb", "alatt", "under", "nem lő", "nem lo")):
+            side = "away" if side_detected == "away" else "home"
+            if any(k in low for k in ("kevesebb", "alatt", "under", "nem lo")):
                 p = matrix_team_goals_prob(adj_home, adj_away, team=side, line=abs(line), at_least=False, rho=eff_rho)
             else:
                 p = matrix_team_goals_prob(adj_home, adj_away, team=side, line=abs(line), at_least=True, rho=eff_rho)
-        elif market == "over_under" or any(k in low for k in ("over", "under", "több mint", "kevesebb mint", "felett", "alatt")):
+        elif market == "over_under" or any(k in low for k in ("over", "under", "tobb mint", "kevesebb mint", "felett", "alatt")):
             line = _parse_threshold(low)
             if line is None:
                 line = 2.5 if sport == "Labdarúgás" else 215.0
@@ -227,20 +261,19 @@ def _option_occurrence_probs(
                 p = (1.0 - p_over) if is_under else p_over
         elif market == "handicap" or any(k in low for k in ("hendikep", "handicap")):
             line = _parse_threshold(low) or 0.0
-            is_away = any(k in low for k in ("vendég", "2", "away")) or (a_low and a_low in low)
-            side = "away" if is_away else "home"
+            side = "away" if side_detected == "away" else "home"
             if sport == "Labdarúgás":
                 p = matrix_handicap_prob(adj_home, adj_away, line=line, side=side, rho=eff_rho)
             else:
                 scale = 10.0
-                eff_margin = ((-margin_diff) + line) if is_away else (margin_diff + line)
+                eff_margin = ((-margin_diff) + line) if side == "away" else (margin_diff + line)
                 p = 1.0 / (1.0 + math.exp(-eff_margin / max(0.1, scale)))
         else:
-            if any(k in low for k in ("döntetlen", "x", "draw")):
+            if re.search(r"(?<!\w)(dontetlen|x|draw)(?!\w)", low):
                 p = p_d if sport == "Labdarúgás" else 0.0
-            elif any(k in low for k in ("hazai", "1", "home", "nyer")) or (h_low and h_low in low):
-                p = p_h
-            elif any(k in low for k in ("vendég", "2", "away")) or (a_low and a_low in low):
+            elif side_detected == "home" or any(k in low for k in ("nyer", "gyozelem", "win")):
+                p = p_h if side_detected != "away" else p_v
+            elif side_detected == "away":
                 p = p_v
             else:
                 p = p_h if idx == 0 else (p_v if idx == 1 else max(0.05, min(0.95, 0.5 + margin_diff * 0.08)))
@@ -320,17 +353,15 @@ def _blend_with_llm_estimates(
     cap = max(0.01, min(0.35, float(max_llm_shift) * (0.25 + 0.75 * data_confidence)))
 
     net_margin_shift = float(delta_home) - float(delta_away)
-    h_low = home_team.strip().lower()
-    a_low = away_team.strip().lower()
     texts = active_texts or [""] * len(model_probs)
 
     blended: list[float] = []
     for mp, lp, txt in zip(model_probs, llm_probs, texts):
-        low = txt.lower()
+        side = _detect_side_in_text(txt, home_team=home_team, away_team=away_team)
         dir_hint = 0.0
-        if any(k in low for k in ("hazai", "1", "home")) or (h_low and h_low in low):
+        if side == "home":
             dir_hint = 1.0 if net_margin_shift >= 0 else -1.0
-        elif any(k in low for k in ("vendég", "2", "away")) or (a_low and a_low in low):
+        elif side == "away":
             dir_hint = -1.0 if net_margin_shift >= 0 else 1.0
 
         adjusted_lp = lp
@@ -355,6 +386,8 @@ def _align_summary_with_probabilities(
     initial_summary: str,
     adj_home: float,
     adj_away: float,
+    home_team: str = "",
+    away_team: str = "",
 ) -> str:
     prob_lines = [
         f"- {opt}: {round(p * 100.0, 1)} %"
@@ -362,6 +395,8 @@ def _align_summary_with_probabilities(
     ]
     prompt = f"""
 Sportág: {sport}
+Hazai csapat (home_team): {home_team or "nincs megadva"}
+Vendég csapat (away_team): {away_team or "nincs megadva"}
 Módosított alapmutatók: hazai={adj_home}, vendég={adj_away}
 Kiszámolt végleges valószínűségek:
 {chr(10).join(prob_lines)}
@@ -369,7 +404,7 @@ Kiszámolt végleges valószínűségek:
 Eredeti elemzés:
 {initial_summary}
 
-Feladat: Írd át vagy finomítsd úgy az elemzést (1-3 mondatban, magyarul), hogy teljes összhangban legyen a fenti végleges százalékokkal, és utaljon az előző 10 meccs formájára is. Ne írjon ellentmondó következtetést a százalékokhoz képest.
+Feladat: Írd át vagy finomítsd úgy az elemzést (1-3 mondatban, magyarul), hogy teljes összhangban legyen a fenti végleges százalékokkal, ne cserélje fel a hazai és a vendég csapatot, és utaljon az előző 10 meccs formájára is. Ne írjon ellentmondó következtetést a százalékokhoz képest.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "elemzes": "összehangolt rövid összefoglaló"
@@ -384,7 +419,7 @@ Válaszolj pontosan ilyen JSON formátumban:
             messages=[
                 {
                     "role": "system",
-                    "content": "Olyan sportelemző vagy, aki az elemzés szövegét szigorúan összhangban tartja a kiszámolt százalékos valószínűségekkel. Csak JSON-t adj vissza.",
+                    "content": "Olyan sportelemző vagy, aki az elemzés szövegét szigorúan összhangban tartja a kiszámolt százalékos valószínűségekkel, és mindig pontosan megkülönbözteti a hazai és a vendég csapatot. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -421,7 +456,11 @@ def extract_hybrid_adjustments(
         home_team=home_team,
         away_team=away_team,
     )
-    web_match_lines = _format_web_recent_matches(web_records)
+    web_match_lines = _format_web_recent_matches(
+        web_records,
+        home_team=home_team,
+        away_team=away_team,
+    )
     web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
     delta_scale = (0.75 if has_numeric_context_shift else 1.0) * conf_scale
     max_delta = (0.45 if sport == "Labdarúgás" else 6.0) * delta_scale
@@ -432,7 +471,9 @@ def extract_hybrid_adjustments(
     prompt = f"""
 Aktuális pontos idő: {time_ctx["iso_local"]} (Dátum: {time_ctx["date_local"]}, Idő: {time_ctx["time_local"]})
 Sportág: {sport}
-Párosítás: {home_team or "Hazai"} vs {away_team or "Vendég"}
+Hazai csapat (home_team): {home_team or "Hazai"}
+Vendég csapat (away_team): {away_team or "Vendég"}
+Párosítás: Hazai={home_team or "Hazai"} vs Vendég={away_team or "Vendég"}
 Piaci mód: {mode_label}
 Opciók: {", ".join(active_texts)}
 Alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
@@ -455,7 +496,7 @@ Kötelezően értékelendő meccs előtti és környezeti tényezők:
 Internetről beolvasott nyers források:
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Használd a rendszerezett előző 10 meccs sorokat és a 6 tényezőt a home_delta és away_delta meghatározásához (legfeljebb ±{round(max_delta, 4)}). Ha kevés a tényleges adat, maradj óvatos és közel a modellhez. A becsult_szazalek értékeit úgy add meg, hogy összhangban legyenek a módosított (alap + delta) hazai/vendég erőmutatókkal ({mode_label}), és adj rövid összefoglalót az előző 10 meccs formájára utalva.
+Feladat: Használd a rendszerezett előző 10 meccs sorokat és a 6 tényezőt a home_delta és away_delta meghatározásához (legfeljebb ±{round(max_delta, 4)}). Ügyelj rá, hogy a home_delta a hazai csapatra ({home_team or "Hazai"}), az away_delta pedig a vendég csapatra ({away_team or "Vendég"}) vonatkozzon. Ha kevés a tényleges adat, maradj óvatos és közel a modellhez. A becsult_szazalek értékeit úgy add meg, hogy összhangban legyenek a módosított (alap + delta) hazai/vendég erőmutatókkal ({mode_label}), és adj rövid összefoglalót az előző 10 meccs formájára utalva.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "tenyezo_hatasok": {{
@@ -482,7 +523,7 @@ Válaszolj pontosan ilyen JSON formátumban:
             messages=[
                 {
                     "role": "system",
-                    "content": "Strukturált sportelemző vagy, aki a rendszerezett előző 10 meccs adatokat, a módosított erőmutatókat és mind a hat tényezőt következetesen figyelembe veszi. Csak JSON-t adj vissza.",
+                    "content": "Strukturált sportelemző vagy, aki a rendszerezett előző 10 meccs adatokat, a módosított erőmutatókat és mind a hat tényezőt következetesen figyelembe veszi, és pontosan megkülönbözteti a hazai és a vendég csapatot. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -671,7 +712,6 @@ def estimate_options_with_ai(
         data_confidence=data_confidence,
     )
 
-
     if data_confidence >= 0.15:
         try:
             client = get_groq_client(api_key=api_key)
@@ -685,6 +725,8 @@ def estimate_options_with_ai(
                 initial_summary=summary,
                 adj_home=adj_home,
                 adj_away=adj_away,
+                home_team=home_team,
+                away_team=away_team,
             )
         except Exception:
             pass
