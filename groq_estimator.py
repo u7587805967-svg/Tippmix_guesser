@@ -4,7 +4,7 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 import streamlit as st
-from groq import Groq
+from groq import APIStatusError, Groq
 from model import (
     apply_context_numeric_adjustments,
     compute_team_strengths_from_history,
@@ -329,12 +329,22 @@ Válaszolj pontosan ilyen JSON formátumban:
             raw_pcts if isinstance(raw_pcts, list) else None,
             surreal_flags,
         )
+    except APIStatusError as e:
+        empty_impacts = {key: 0.0 for key in CONTEXT_KEYS}
+        return (
+            base_home_metric,
+            base_away_metric,
+            f"Az AI-becslés nem volt elérhető (APIStatusError {e.status_code}: {e}).",
+            empty_impacts,
+            None,
+            default_surreal,
+        )
     except Exception as e:
         empty_impacts = {key: 0.0 for key in CONTEXT_KEYS}
         return (
             base_home_metric,
             base_away_metric,
-            f"Az AI-becslés nem volt elérhető ({type(e).__name__}).",
+            f"Az AI-becslés nem volt elérhető ({type(e).__name__}: {e}).",
             empty_impacts,
             None,
             default_surreal,
