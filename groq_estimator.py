@@ -107,6 +107,75 @@ def normalize_match_context(match_context: dict[str, str] | None) -> dict[str, s
     return {key: str(src.get(key, "") or "").strip() for key in CONTEXT_KEYS}
 
 
+def _extract_verified_match_records(
+    db_recent_matches: list[dict] | None,
+    web_records: list[dict] | None,
+    home_team: str = "",
+    away_team: str = "",
+) -> list[dict[str, str]]:
+    verified: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
+
+    for m in (db_recent_matches or [])[:5]:
+        dt = str(m.get("match_date", "") or "").strip()[:10]
+        ht = str(m.get("home_team", "") or "").strip()
+        at = str(m.get("away_team", "") or "").strip()
+        hm = str(m.get("home_metric", "") or "").strip()
+        am = str(m.get("away_metric", "") or "").strip()
+        if ht and at and hm and am:
+            key = (dt, _norm_text(ht), _norm_text(at), hm, am)
+            if key not in seen:
+                seen.add(key)
+                verified.append({
+                    "date": dt or "ismeretlen dátum",
+                    "home": ht,
+                    "away": at,
+                    "score": f"{hm}-{am}",
+                    "source": "DB",
+                })
+
+    for r in (web_records or [])[:5]:
+        src = re.sub(r"\s+", " ", str(r.get("source", "") or "").strip())[:45]
+        txt = re.sub(r"\s+", " ", str(r.get("text", "") or "").strip())
+        dt = str(r.get("timestamp", "") or "").strip()[:10]
+        if not dt:
+            m_dt = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", txt)
+            dt = m_dt.group(1) if m_dt else ""
+        score_match = re.search(
+            r"\b([A-Za-zÁÉÍÓÖŐÚÜŰ0-9 .'-]{2,28}?)\s+(\d{1,3})\s*[-:]\s*(\d{1,3})\s+([A-Za-zÁÉÍÓÖŐÚÜŰ0-9 .'-]{2,28})\b",
+            txt,
+        )
+        if score_match:
+            t1 = score_match.group(1).strip()
+            s1 = score_match.group(2).strip()
+            s2 = score_match.group(3).strip()
+            t2 = score_match.group(4).strip()
+            if _contains_team_name(t1 + " " + t2, home_team) or _contains_team_name(t1 + " " + t2, away_team):
+                key = (dt, _norm_text(t1), _norm_text(t2), s1, s2)
+                if key not in seen:
+                    seen.add(key)
+                    verified.append({
+                        "date": dt or "ismeretlen dátum",
+                        "home": t1,
+                        "away": t2,
+                        "score": f"{s1}-{s2}",
+                        "source": src or "Web",
+                    })
+
+    return verified[:5]
+
+
+def _format_verified_stats_block(verified_matches: list[dict[str, str]]) -> str:
+    if not verified_matches:
+        return "Ellenőrzött meccseredmények (max. 5, időszakhoz kötött): nincs igazolt eredmény a forrásokban."
+    lines = ["Ellenőrzött meccseredmények (max. 5, időszakhoz kötött):"]
+    for item in verified_matches:
+        lines.append(
+            f"- [{item['date']}] {item['home']} {item['score']} {item['away']} (forrás: {item['source']})"
+        )
+    return "\n".join(lines)
+
+
 def _format_db_recent_matches(
     recent_matches: list[dict],
     home_team: str = "",
@@ -192,6 +261,29 @@ def _llm_driven_probabilities(
     return normalize_probabilities(probs, mutually_exclusive=mutually_exclusive)
 
 
+def _build_grounded_summary(
+    raw_summary: str,
+    verified_matches: list[dict[str, str]],
+    eff_date: str,
+) -> str:
+    cleaned = re.sub(r"\s+", " ", str(raw_summary or "").strip())
+    if not cleaned:
+        cleaned = "Az AI becslése alapján készült összefoglaló."
+
+    if verified_matches:
+        sample_str = ", ".join(
+            f"{m['date']}: {m['home']} {m['score']} {m['away']} ({m['source']})"
+            for m in verified_matches[:5]
+        )
+        stats_line = f"Ellenőrzött meccsek ({eff_date} előtti, max. 5): {sample_str}."
+    else:
+        stats_line = f"Ellenőrzött meccsek ({eff_date} előtti, max. 5): nincs igazolt eredmény a forrásokban."
+
+    if stats_line not in cleaned:
+        cleaned = f"{cleaned} {stats_line}".strip()
+    return cleaned
+
+
 def extract_llm_estimation(
     sport: str,
     active_texts: list[str],
@@ -207,8 +299,17 @@ def extract_llm_estimation(
     api_key: str | None = None,
     model_name: str = DEFAULT_GROQ_MODEL,
     temperature: float = 0.25,
+    eff_date: str = "",
 ) -> tuple[float, float, str, dict[str, float], list[float] | None, list[bool]]:
     ctx = normalize_match_context(match_context)
+    effective_date = eff_date or time_ctx["date_local"]
+    verified_matches = _extract_verified_match_records(
+        db_recent_matches=db_recent_matches,
+        web_records=web_records,
+        home_team=home_team,
+        away_team=away_team,
+    )
+    verified_block = _format_verified_stats_block(verified_matches)
     db_lines = _format_db_recent_matches(
         db_recent_matches or [],
         home_team=home_team,
@@ -235,11 +336,13 @@ def extract_llm_estimation(
     ]
 
     prompt = f"""
-Idő: {time_ctx["date_local"]} | Sport: {sport}
+Idő: {effective_date} | Sport: {sport}
 Hazai: {home_team or "Hazai"} | Vendég: {away_team or "Vendég"}
 Mód: {mode_label} | Alap: {base_home_metric} / {base_away_metric}
 Opciók:
 {indexed_options}
+
+{verified_block}
 
 DB előzmények:
 {chr(10).join(db_lines) if db_lines else "- nincs"}
@@ -253,7 +356,7 @@ Webes kivonatok:
 Megadott tényezők:
 {chr(10).join(ctx_lines) if ctx_lines else "- nincs külön megadva, értékeld a 6 tényezőt (forma, naptár, taktika, öltöző, helyszín, bíró) a források alapján."}
 
-Feladat: Becsüld meg közvetlenül az opciók százalékát (`becsult_szazalek`, {len(active_texts)} db szám 0.0-100.0). Ha egy opció sportágilag szürreális/irreális, `szurrealis_opciok` adott eleme legyen `true` és a százaléka `0.0`. Adj `home_delta`, `away_delta`, `tenyezo_hatasok` és 1-3 mondatos `elemzes` mezőt.
+Feladat: Becsüld meg közvetlenül az opciók százalékát (`becsult_szazalek`, {len(active_texts)} db szám 0.0-100.0). Ha egy opció sportágilag szürreális/irreális, `szurrealis_opciok` adott eleme legyen `true` és a százaléka `0.0`. Az `elemzes` mezőben kizárólag a fenti ellenőrzött meccseredményekre és forrásokra hivatkozz konkrét mérkőzésszámmal vagy gólátlaggal, ne találj ki nem igazolt statisztikákat. Adj `home_delta`, `away_delta`, `tenyezo_hatasok` és 1-3 mondatos `elemzes` mezőt.
 JSON:
 {{"szurrealis_opciok":[false],"tenyezo_hatasok":{{"forma_es_psziches_allapot":0.0,"naptar_utazas_pihenoido":0.0,"edzoi_taktika_rotacio":0.0,"oltozoi_es_klub_hatter":0.0,"helyszin_palya_kornyezet":0.0,"jatekvezetoi_stilus":0.0}},"home_delta":0.0,"away_delta":0.0,"becsult_szazalek":[25.0],"elemzes":"rövid összefoglaló"}}
 """
@@ -267,7 +370,7 @@ JSON:
             messages=[
                 {
                     "role": "system",
-                    "content": "Tömör, önálló sportelemző vagy. Közvetlenül becsülöd az opciók esélyét, felismered a szürreális opciókat, és nem cseréled fel a hazai és vendég csapatot. Csak JSON-t adj vissza.",
+                    "content": "Tömör, önálló sportelemző vagy. Közvetlenül becsülöd az opciók esélyét, felismered a szürreális opciókat, nem cseréled fel a hazai és vendég csapatot, és csak a megadott, időszakhoz kötött ellenőrzött meccseredményekből indulsz ki. Csak JSON-t adj vissza.",
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -299,7 +402,11 @@ JSON:
             a_delta = 0.0
 
         min_floor = 0.20 if sport == "Labdarúgás" else 20.0
-        summary = str(data.get("elemzes", "")).strip() or "Az AI becslése alapján készült összefoglaló."
+        summary = _build_grounded_summary(
+            raw_summary=str(data.get("elemzes", "")),
+            verified_matches=verified_matches,
+            eff_date=effective_date,
+        )
         raw_pcts = data.get("becsult_szazalek")
         return (
             max(min_floor, round(base_home_metric + h_delta, 4)),
@@ -311,20 +418,30 @@ JSON:
         )
     except APIStatusError as e:
         empty_impacts = {key: 0.0 for key in CONTEXT_KEYS}
+        err_summary = _build_grounded_summary(
+            raw_summary=f"Az AI-becslés nem volt elérhető (APIStatusError {e.status_code}: {e}).",
+            verified_matches=verified_matches,
+            eff_date=effective_date,
+        )
         return (
             base_home_metric,
             base_away_metric,
-            f"Az AI-becslés nem volt elérhető (APIStatusError {e.status_code}: {e}).",
+            err_summary,
             empty_impacts,
             None,
             default_surreal,
         )
     except Exception as e:
         empty_impacts = {key: 0.0 for key in CONTEXT_KEYS}
+        err_summary = _build_grounded_summary(
+            raw_summary=f"Az AI-becslés nem volt elérhető ({type(e).__name__}: {e}).",
+            verified_matches=verified_matches,
+            eff_date=effective_date,
+        )
         return (
             base_home_metric,
             base_away_metric,
-            f"Az AI-becslés nem volt elérhető ({type(e).__name__}: {e}).",
+            err_summary,
             empty_impacts,
             None,
             default_surreal,
@@ -413,7 +530,7 @@ def estimate_options_with_ai(
         sport=sport,
         options=[home_team.strip(), away_team.strip()] + active_texts,
         days_lookback=90,
-        limit=6,
+        limit=5,
         as_of_date=eff_date,
     )
     web_records = search_structured_web(
@@ -423,6 +540,13 @@ def estimate_options_with_ai(
         as_of_iso=time_ctx["iso_local"],
         max_results=5,
         feed_urls=feed_urls,
+    )
+
+    verified_matches = _extract_verified_match_records(
+        db_recent_matches=db_recent_matches,
+        web_records=web_records,
+        home_team=home_team,
+        away_team=away_team,
     )
 
     adj_home, adj_away, summary, factor_impacts, raw_llm_pcts, surreal_flags = extract_llm_estimation(
@@ -440,6 +564,7 @@ def estimate_options_with_ai(
         api_key=api_key,
         model_name=model_name,
         temperature=temperature,
+        eff_date=eff_date,
     )
 
     llm_probs = _llm_driven_probabilities(
@@ -451,7 +576,11 @@ def estimate_options_with_ai(
     if llm_probs is None:
         final_probs = [0.0 for _ in surreal_flags]
         if not summary.startswith("Az AI-becslés"):
-            summary = "Az AI nem adott érvényes százalékos becslést az opciókra."
+            summary = _build_grounded_summary(
+                raw_summary="Az AI nem adott érvényes százalékos becslést az opciókra.",
+                verified_matches=verified_matches,
+                eff_date=eff_date,
+            )
     else:
         final_probs = llm_probs
 
@@ -477,6 +606,8 @@ def estimate_options_with_ai(
         "tenyezo_hatasok": combined_factors,
         "live_records_count": len(web_records),
         "db_recent_matches_count": len(db_recent_matches),
+        "verified_matches_count": len(verified_matches),
+        "verified_matches": verified_matches,
         "history_matches_used": strength_info["matches_used"],
         "home_matches_used": strength_info.get("home_matches_used", 0),
         "away_matches_used": strength_info.get("away_matches_used", 0),
