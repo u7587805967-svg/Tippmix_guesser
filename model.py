@@ -271,7 +271,7 @@ def load_recent_matches(
     sport: str,
     options: list[str],
     days_lookback: int = 90,
-    limit: int = 10,
+    limit: int = 5,
     as_of_date: str | None = None,
     db_path: Path = DB_PATH,
 ) -> list[dict]:
