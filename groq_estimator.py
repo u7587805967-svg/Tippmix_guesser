@@ -249,7 +249,7 @@ def _option_occurrence_probs(
     return normalize_probabilities(out, mutually_exclusive=False)
 
 
-def _compute_dynamic_model_weight(
+def _compute_data_confidence(
     history_matches_used: int,
     home_matches_used: int,
     away_matches_used: int,
@@ -257,27 +257,46 @@ def _compute_dynamic_model_weight(
 ) -> float:
     team_samples = min(home_matches_used, away_matches_used)
     evidence_score = (
-        min(1.0, history_matches_used / 30.0) * 0.35
-        + min(1.0, team_samples / 8.0) * 0.45
-        + min(1.0, live_records_count / 6.0) * 0.20
+        min(1.0, max(0, history_matches_used) / 30.0) * 0.35
+        + min(1.0, max(0, team_samples) / 8.0) * 0.45
+        + min(1.0, max(0, live_records_count) / 6.0) * 0.20
     )
-    weight = 0.55 + (0.30 * evidence_score)
-    return round(max(0.55, min(0.85, weight)), 4)
+    return round(max(0.0, min(1.0, evidence_score)), 4)
+
+
+def _compute_dynamic_model_weight(
+    history_matches_used: int,
+    home_matches_used: int,
+    away_matches_used: int,
+    live_records_count: int,
+) -> float:
+    evidence_score = _compute_data_confidence(
+        history_matches_used=history_matches_used,
+        home_matches_used=home_matches_used,
+        away_matches_used=away_matches_used,
+        live_records_count=live_records_count,
+    )
+    weight = 0.92 - (0.27 * evidence_score)
+    return round(max(0.65, min(0.95, weight)), 4)
 
 
 def _blend_with_llm_estimates(
     model_probs: list[float],
     raw_llm_pcts: object,
     mutually_exclusive: bool,
-    model_weight: float = 0.65,
-    max_llm_shift: float = 0.18,
+    model_weight: float = 0.80,
+    max_llm_shift: float = 0.12,
     delta_home: float = 0.0,
     delta_away: float = 0.0,
     active_texts: list[str] | None = None,
     home_team: str = "",
     away_team: str = "",
+    data_confidence: float = 0.0,
 ) -> list[float]:
     if not isinstance(raw_llm_pcts, list) or len(raw_llm_pcts) != len(model_probs):
+        return normalize_probabilities(model_probs, mutually_exclusive=mutually_exclusive)
+
+    if data_confidence < 0.05:
         return normalize_probabilities(model_probs, mutually_exclusive=mutually_exclusive)
 
     llm_probs: list[float] = []
@@ -295,9 +314,10 @@ def _blend_with_llm_estimates(
         if llm_sum > 0:
             llm_probs = [p / llm_sum for p in llm_probs]
 
-    w_model = max(0.0, min(1.0, float(model_weight)))
+    effective_llm_share = (1.0 - max(0.0, min(1.0, float(model_weight)))) * (0.25 + 0.75 * data_confidence)
+    w_model = max(0.50, min(1.0, 1.0 - effective_llm_share))
     w_llm = 1.0 - w_model
-    cap = max(0.02, min(0.50, float(max_llm_shift)))
+    cap = max(0.01, min(0.35, float(max_llm_shift) * (0.25 + 0.75 * data_confidence)))
 
     net_margin_shift = float(delta_home) - float(delta_away)
     h_low = home_team.strip().lower()
@@ -315,7 +335,7 @@ def _blend_with_llm_estimates(
 
         adjusted_lp = lp
         if abs(net_margin_shift) > 1e-6 and dir_hint != 0.0:
-            smooth_nudging = max(-0.06, min(0.06, net_margin_shift * 0.04 * dir_hint))
+            smooth_nudging = max(-0.04, min(0.04, net_margin_shift * 0.03 * dir_hint * data_confidence))
             adjusted_lp = max(0.01, min(0.99, lp + smooth_nudging))
 
         raw_mix = w_model * mp + w_llm * adjusted_lp
@@ -392,7 +412,9 @@ def extract_hybrid_adjustments(
     model_name: str = "qwen/qwen3.8-27b",
     temperature: float = 0.1,
     has_numeric_context_shift: bool = False,
+    data_confidence: float = 0.0,
 ) -> tuple[float, float, str, dict[str, float], list[float] | None]:
+    conf_scale = 0.25 + 0.75 * max(0.0, min(1.0, data_confidence))
     ctx = normalize_match_context(match_context)
     db_lines = _format_db_recent_matches(
         db_recent_matches or [],
@@ -401,7 +423,7 @@ def extract_hybrid_adjustments(
     )
     web_match_lines = _format_web_recent_matches(web_records)
     web_lines = [f"[{r['source']} @ {r.get('timestamp', '')}] {r['text']}" for r in web_records[:10]]
-    delta_scale = 0.75 if has_numeric_context_shift else 1.0
+    delta_scale = (0.75 if has_numeric_context_shift else 1.0) * conf_scale
     max_delta = (0.45 if sport == "Labdarúgás" else 6.0) * delta_scale
     factor_cap = (0.12 if sport == "Labdarúgás" else 1.5) * delta_scale
     safe_temp = max(0.0, min(1.5, float(temperature)))
@@ -414,6 +436,7 @@ Párosítás: {home_team or "Hazai"} vs {away_team or "Vendég"}
 Piaci mód: {mode_label}
 Opciók: {", ".join(active_texts)}
 Alap mutatók: hazai={base_home_metric}, vendég={base_away_metric}
+Adat-megbízhatóság (0.0-1.0): {round(data_confidence, 3)}
 
 Rendszerezett előző 10 meccs adatok (helyi adatbázis - load_recent_matches):
 {chr(10).join(db_lines) if db_lines else "- Nincs releváns helyi adatbázis-bejegyzés."}
@@ -432,7 +455,7 @@ Kötelezően értékelendő meccs előtti és környezeti tényezők:
 Internetről beolvasott nyers források:
 {chr(10).join(web_lines) if web_lines else "Nincs külső találat."}
 
-Feladat: Használd a rendszerezett előző 10 meccs sorokat és a 6 tényezőt a home_delta és away_delta meghatározásához (legfeljebb ±{round(max_delta, 4)}). A becsult_szazalek értékeit úgy add meg, hogy összhangban legyenek a módosított (alap + delta) hazai/vendég erőmutatókkal ({mode_label}), és adj rövid összefoglalót az előző 10 meccs formájára utalva.
+Feladat: Használd a rendszerezett előző 10 meccs sorokat és a 6 tényezőt a home_delta és away_delta meghatározásához (legfeljebb ±{round(max_delta, 4)}). Ha kevés a tényleges adat, maradj óvatos és közel a modellhez. A becsult_szazalek értékeit úgy add meg, hogy összhangban legyenek a módosított (alap + delta) hazai/vendég erőmutatókkal ({mode_label}), és adj rövid összefoglalót az előző 10 meccs formájára utalva.
 Válaszolj pontosan ilyen JSON formátumban:
 {{
   "tenyezo_hatasok": {{
@@ -565,6 +588,7 @@ def estimate_options_with_ai(
             "home_matches_used": strength_info.get("home_matches_used", 0),
             "away_matches_used": strength_info.get("away_matches_used", 0),
             "missing_both_teams": missing_both_teams,
+            "data_confidence": 0.0,
         }
 
     active_texts = [text for _, text in active_items]
@@ -585,6 +609,18 @@ def estimate_options_with_ai(
         feed_urls=feed_urls,
     )
 
+    hist_used = int(strength_info.get("matches_used", 0) or 0)
+    home_used = int(strength_info.get("home_matches_used", 0) or 0)
+    away_used = int(strength_info.get("away_matches_used", 0) or 0)
+    live_cnt = len(web_records)
+
+    data_confidence = _compute_data_confidence(
+        history_matches_used=hist_used,
+        home_matches_used=home_used,
+        away_matches_used=away_used,
+        live_records_count=live_cnt,
+    )
+
     adj_home, adj_away, summary, factor_impacts, raw_llm_pcts = extract_hybrid_adjustments(
         sport=sport,
         active_texts=active_texts,
@@ -601,6 +637,7 @@ def estimate_options_with_ai(
         model_name=model_name,
         temperature=temperature,
         has_numeric_context_shift=has_num_shift,
+        data_confidence=data_confidence,
     )
 
     model_probs = _option_occurrence_probs(
@@ -614,10 +651,10 @@ def estimate_options_with_ai(
     )
 
     model_weight = _compute_dynamic_model_weight(
-        history_matches_used=int(strength_info.get("matches_used", 0) or 0),
-        home_matches_used=int(strength_info.get("home_matches_used", 0) or 0),
-        away_matches_used=int(strength_info.get("away_matches_used", 0) or 0),
-        live_records_count=len(web_records),
+        history_matches_used=hist_used,
+        home_matches_used=home_used,
+        away_matches_used=away_used,
+        live_records_count=live_cnt,
     )
 
     final_probs = _blend_with_llm_estimates(
@@ -625,29 +662,37 @@ def estimate_options_with_ai(
         raw_llm_pcts=raw_llm_pcts,
         mutually_exclusive=mutually_exclusive,
         model_weight=model_weight,
-        max_llm_shift=0.18,
+        max_llm_shift=0.12,
         delta_home=adj_home - num_home,
         delta_away=adj_away - num_away,
         active_texts=active_texts,
         home_team=home_team,
         away_team=away_team,
+        data_confidence=data_confidence,
     )
 
-    try:
-        client = get_groq_client(api_key=api_key)
-        summary = _align_summary_with_probabilities(
-            client=client,
-            model_name=model_name,
-            temperature=temperature,
-            sport=sport,
-            active_texts=active_texts,
-            final_probs=final_probs,
-            initial_summary=summary,
-            adj_home=adj_home,
-            adj_away=adj_away,
+
+    if data_confidence >= 0.15:
+        try:
+            client = get_groq_client(api_key=api_key)
+            summary = _align_summary_with_probabilities(
+                client=client,
+                model_name=model_name,
+                temperature=temperature,
+                sport=sport,
+                active_texts=active_texts,
+                final_probs=final_probs,
+                initial_summary=summary,
+                adj_home=adj_home,
+                adj_away=adj_away,
+            )
+        except Exception:
+            pass
+    elif data_confidence < 0.05:
+        summary = (
+            f"Kevés valós adat áll rendelkezésre (adatbázis: {hist_used} meccs, web: {live_cnt} találat), "
+            "ezért az LLM-keverés ki lett kapcsolva, és a becslés a statisztikai alapmodellre támaszkodik."
         )
-    except Exception:
-        pass
 
     if missing_team_note and missing_team_note.strip() not in summary:
         summary = f"{summary.rstrip()}{missing_team_note}".strip()
@@ -668,11 +713,12 @@ def estimate_options_with_ai(
         "checked_at": time_ctx["iso_local"],
         "match_context": norm_ctx,
         "tenyezo_hatasok": combined_factors,
-        "live_records_count": len(web_records),
+        "live_records_count": live_cnt,
         "db_recent_matches_count": len(db_recent_matches),
-        "history_matches_used": strength_info["matches_used"],
-        "home_matches_used": strength_info.get("home_matches_used", 0),
-        "away_matches_used": strength_info.get("away_matches_used", 0),
+        "history_matches_used": hist_used,
+        "home_matches_used": home_used,
+        "away_matches_used": away_used,
         "model_weight": model_weight,
+        "data_confidence": data_confidence,
         "missing_both_teams": missing_both_teams,
     }
