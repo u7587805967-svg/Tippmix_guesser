@@ -1,11 +1,28 @@
 import math
+import re
 import sqlite3
-from datetime import datetime, timedelta
+import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
 
 DB_PATH = Path("sport_adatok.db")
+
+
+def _norm_key(value: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(value or "").strip().lower())
+    decomposed = unicodedata.normalize("NFKD", cleaned)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _parse_ref_dt(as_of_date: str | None) -> datetime:
+    if as_of_date:
+        try:
+            return datetime.fromisoformat(str(as_of_date)[:10]).replace(tzinfo=timezone.utc)
+        except Exception:
+            pass
+    return datetime.now(timezone.utc)
 
 
 def poisson_pmf(k: int, lam: float) -> float:
@@ -118,7 +135,7 @@ def matrix_handicap_prob(
     return max(0.0, min(1.0, prob))
 
 
-def two_way_rating_prob(rating_a: float, rating_b: float, scale: float = 10.0) -> tuple[float, float]:
+def two_way_rating_prob(rating_a: float, rating_b: float, scale: float = 12.0) -> tuple[float, float]:
     diff = (float(rating_a) - float(rating_b)) / max(1e-6, float(scale))
     p_a = 1.0 / (1.0 + math.exp(-diff))
     return p_a, 1.0 - p_a
@@ -131,17 +148,12 @@ def compute_sport_probabilities(
     num_options: int,
     rho: float | None = None,
 ) -> list[float]:
-    if sport in ("Labdarúgás", "Jégkorong", "Kézilabda"):
-        default_rho = {"Labdarúgás": -0.10, "Jégkorong": -0.06, "Kézilabda": -0.04}.get(sport, -0.08)
-        eff_rho = default_rho if rho is None else rho
+    if sport == "Labdarúgás":
+        eff_rho = -0.10 if rho is None else rho
         base = match_1x2_dixon_coles(home_strength, away_strength, rho=eff_rho)
         ordered = [base["H"], base["D"], base["V"]]
-    elif sport in ("Kosárlabda", "Tenisz", "E-sport"):
-        scale = 12.0 if sport == "Kosárlabda" else (0.25 if sport == "Tenisz" else 15.0)
-        pa, pb = two_way_rating_prob(home_strength, away_strength, scale=scale)
-        ordered = [pa, pb]
     else:
-        pa, pb = two_way_rating_prob(home_strength, away_strength, scale=10.0)
+        pa, pb = two_way_rating_prob(home_strength, away_strength, scale=12.0)
         ordered = [pa, pb]
 
     if num_options <= len(ordered):
@@ -239,7 +251,7 @@ def upsert_match_stat(
     db_path: Path = DB_PATH,
 ) -> None:
     init_db(db_path)
-    dt = match_date or datetime.utcnow().strftime("%Y-%m-%d")
+    dt = match_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -264,7 +276,7 @@ def load_recent_matches(
     db_path: Path = DB_PATH,
 ) -> list[dict]:
     init_db(db_path)
-    ref_dt = datetime.fromisoformat(as_of_date[:10]) if as_of_date else datetime.utcnow()
+    ref_dt = _parse_ref_dt(as_of_date)
     cutoff = (ref_dt - timedelta(days=days_lookback)).strftime("%Y-%m-%d")
     upper_bound = ref_dt.strftime("%Y-%m-%d")
     with sqlite3.connect(db_path) as conn:
@@ -280,21 +292,21 @@ def load_recent_matches(
         ).fetchall()
 
     tokens = {
-        w.lower()
+        _norm_key(w)
         for opt in options
         for w in opt.replace("-", " ").split()
-        if len(w) > 2
+        if len(_norm_key(w)) > 2
     }
     scored: list[tuple[int, dict]] = []
     for r in rows:
         d = dict(r)
-        haystack = f"{d['league']} {d['home_team']} {d['away_team']} {d['injuries']} {d['form_summary']}".lower()
-        score = sum(1 for t in tokens if t in haystack)
-        scored.append((score, d))
+        haystack = _norm_key(f"{d['home_team']} {d['away_team']} {d['league']}")
+        score = sum(1 for t in tokens if re.search(rf"(?<!\w){re.escape(t)}(?!\w)", haystack))
+        if score > 0:
+            scored.append((score, d))
 
     scored.sort(key=lambda item: (item[0], item[1]["match_date"]), reverse=True)
-    matched = [d for s, d in scored if s > 0][:limit]
-    return matched if matched else [dict(r) for r in rows[:limit]]
+    return [d for _, d in scored[:limit]]
 
 
 def compute_team_strengths_from_history(
@@ -309,7 +321,7 @@ def compute_team_strengths_from_history(
     db_path: Path = DB_PATH,
 ) -> dict[str, object]:
     init_db(db_path)
-    ref_dt = datetime.fromisoformat(as_of_date[:10]) if as_of_date else datetime.utcnow()
+    ref_dt = _parse_ref_dt(as_of_date)
     cutoff = (ref_dt - timedelta(days=days_lookback)).strftime("%Y-%m-%d")
     upper_bound = ref_dt.strftime("%Y-%m-%d")
 
@@ -356,14 +368,14 @@ def compute_team_strengths_from_history(
     for r in rows:
         d = dict(r)
         try:
-            m_dt = datetime.fromisoformat(str(d["match_date"])[:10])
+            m_dt = datetime.fromisoformat(str(d["match_date"])[:10]).replace(tzinfo=timezone.utc)
             age_days = max(0.0, (ref_dt - m_dt).days)
         except Exception:
             age_days = 30.0
         weight = math.exp(-math.log(2.0) * age_days / max(1.0, half_life_days))
 
-        h_team = str(d["home_team"]).strip()
-        a_team = str(d["away_team"]).strip()
+        h_team = _norm_key(d["home_team"])
+        a_team = _norm_key(d["away_team"])
         h_val = float(d["home_metric"])
         a_val = float(d["away_metric"])
 
@@ -407,8 +419,8 @@ def compute_team_strengths_from_history(
     avg_a = (weighted_away_for / w_a_sum) if w_a_sum > 0 else default_away_metric
     prior_w = max(0.0, float(prior_weight))
 
-    h_key = home_team.strip()
-    a_key = away_team.strip()
+    h_key = _norm_key(home_team)
+    a_key = _norm_key(away_team)
 
     if h_key and h_key in team_attack_w and team_attack_w[h_key] > 0:
         w_h = team_attack_w[h_key]
@@ -495,7 +507,7 @@ def log_tip(record: dict, db_path: Path = DB_PATH) -> None:
     clv = calculate_clv(odd, closing_odd)
     outcome = record.get("eredmeny")
     outcome_val = int(outcome) if outcome in (0, 1) else None
-    created_at = record.get("created_at") or datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    created_at = record.get("created_at") or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -612,11 +624,11 @@ def backtest_out_of_sample(
         if past_slice.empty:
             continue
 
-        ref_dt = datetime.fromisoformat(as_of[:10])
+        ref_dt = _parse_ref_dt(as_of)
         h_for = a_for = w_sum = 0.0
         for _, pr in past_slice.iterrows():
             try:
-                p_dt = datetime.fromisoformat(str(pr["match_date"])[:10])
+                p_dt = datetime.fromisoformat(str(pr["match_date"])[:10]).replace(tzinfo=timezone.utc)
                 age = max(0.0, (ref_dt - p_dt).days)
             except Exception:
                 age = 30.0
