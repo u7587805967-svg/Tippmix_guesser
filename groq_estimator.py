@@ -59,6 +59,23 @@ def _detect_side_in_text(text: str, home_team: str = "", away_team: str = "") ->
     return None
 
 
+def _is_meaningful_option(text: str, home_team: str = "", away_team: str = "") -> bool:
+    low = _norm_text(text)
+    if not low or len(low) < 2:
+        return False
+    if re.fullmatch(r"[\W_]+", low):
+        return False
+    if re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?", low):
+        return False
+    if _detect_side_in_text(text, home_team=home_team, away_team=away_team) is not None:
+        return True
+    if re.search(r"(?<!\w)(dontetlen|x|draw|1x2|over|under|hendikep|handicap|btts|gg|btts_yes|btts_no)(?!\w)", low):
+        return True
+    if any(k in low for k in ("gol", "lo", "szerez", "score", "pont", "tobb", "kevesebb", "felett", "alatt", "nyer", "gyozelem", "win")):
+        return True
+    return len(re.findall(r"[a-z0-9]", low)) >= 3
+
+
 def get_current_time_context() -> dict[str, str]:
     now_local = datetime.now().astimezone()
     now_utc = datetime.now(timezone.utc)
@@ -271,12 +288,14 @@ def _option_occurrence_probs(
         else:
             if re.search(r"(?<!\w)(dontetlen|x|draw)(?!\w)", low):
                 p = p_d if sport == "Labdarúgás" else 0.0
-            elif side_detected == "home" or any(k in low for k in ("nyer", "gyozelem", "win")):
-                p = p_h if side_detected != "away" else p_v
+            elif side_detected == "home":
+                p = p_h
             elif side_detected == "away":
                 p = p_v
+            elif any(k in low for k in ("nyer", "gyozelem", "win")):
+                p = p_h if idx == 0 else p_v
             else:
-                p = p_h if idx == 0 else (p_v if idx == 1 else max(0.05, min(0.95, 0.5 + margin_diff * 0.08)))
+                p = p_h if idx == 0 else (p_v if idx == 1 else max(0.05, min(0.95, 0.5 + margin_diff * 0.06)))
         out.append(max(0.0, min(1.0, float(p))))
 
     return normalize_probabilities(out, mutually_exclusive=False)
@@ -589,7 +608,13 @@ def estimate_options_with_ai(
     time_ctx = get_current_time_context()
     eff_date = as_of_date or time_ctx["date_local"]
     norm_ctx = normalize_match_context(match_context)
-    active_items = [(idx, opt.strip()) for idx, opt in enumerate(options[:6]) if opt.strip()]
+    non_empty_items = [(idx, opt.strip()) for idx, opt in enumerate(options[:6]) if opt.strip()]
+    valid_items = [
+        (idx, opt)
+        for idx, opt in non_empty_items
+        if _is_meaningful_option(opt, home_team=home_team, away_team=away_team)
+    ]
+    ignored_count = len(non_empty_items) - len(valid_items)
     result: list[float | None] = [None] * 6
 
     strength_info = compute_team_strengths_from_history(
@@ -607,6 +632,11 @@ def estimate_options_with_ai(
         if missing_both_teams
         else ""
     )
+    invalid_opt_note = (
+        f" {ignored_count} db túl rövid vagy általános/értelmezhetetlen opcióra nem számoltam esélyt."
+        if ignored_count > 0
+        else ""
+    )
 
     num_home, num_away, numeric_ctx_deltas = apply_context_numeric_adjustments(
         sport=sport,
@@ -616,8 +646,13 @@ def estimate_options_with_ai(
     )
     has_num_shift = any(abs(v) > 1e-9 for v in numeric_ctx_deltas.values())
 
-    if not active_items:
-        return result, f"Nem adtál meg kitöltött opciót.{missing_team_note}", {
+    if not valid_items:
+        base_msg = (
+            "Nem adtál meg értelmezhető opciót."
+            if non_empty_items
+            else "Nem adtál meg kitöltött opciót."
+        )
+        return result, f"{base_msg}{invalid_opt_note}{missing_team_note}", {
             "base_home": resolved_home,
             "base_away": resolved_away,
             "adj_home": num_home,
@@ -629,10 +664,11 @@ def estimate_options_with_ai(
             "home_matches_used": strength_info.get("home_matches_used", 0),
             "away_matches_used": strength_info.get("away_matches_used", 0),
             "missing_both_teams": missing_both_teams,
+            "ignored_options_count": ignored_count,
             "data_confidence": 0.0,
         }
 
-    active_texts = [text for _, text in active_items]
+    active_texts = [text for _, text in valid_items]
     search_parts = [home_team.strip(), away_team.strip()] + active_texts
     db_recent_matches = load_recent_matches(
         sport=sport,
@@ -736,10 +772,11 @@ def estimate_options_with_ai(
             "ezért az LLM-keverés ki lett kapcsolva, és a becslés a statisztikai alapmodellre támaszkodik."
         )
 
-    if missing_team_note and missing_team_note.strip() not in summary:
-        summary = f"{summary.rstrip()}{missing_team_note}".strip()
+    for note in (invalid_opt_note, missing_team_note):
+        if note and note.strip() not in summary:
+            summary = f"{summary.rstrip()}{note}".strip()
 
-    for pos, (orig_idx, _) in enumerate(active_items):
+    for pos, (orig_idx, _) in enumerate(valid_items):
         result[orig_idx] = round(final_probs[pos] * 100.0, 1)
 
     combined_factors = {
@@ -763,4 +800,5 @@ def estimate_options_with_ai(
         "model_weight": model_weight,
         "data_confidence": data_confidence,
         "missing_both_teams": missing_both_teams,
+        "ignored_options_count": ignored_count,
     }
