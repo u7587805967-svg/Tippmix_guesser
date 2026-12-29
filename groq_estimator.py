@@ -14,6 +14,8 @@ from model import (
 from web_engine import search_structured_web
 
 
+DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+
 CONTEXT_KEYS = (
     "forma_es_psziches_allapot",
     "naptar_utazas_pihenoido",
@@ -95,6 +97,8 @@ def get_groq_client(api_key: str | None = None) -> Groq:
         or secret_key.strip()
         or os.getenv("GROQ_API_KEY", "").strip()
     )
+    if not resolved_key:
+        raise ValueError("Hiányzik a GROQ_API_KEY beállítás.")
     return Groq(api_key=resolved_key)
 
 
@@ -201,7 +205,7 @@ def extract_llm_estimation(
     away_team: str = "",
     mutually_exclusive: bool = False,
     api_key: str | None = None,
-    model_name: str = "qwen/qwen3.8-27b",
+    model_name: str = DEFAULT_GROQ_MODEL,
     temperature: float = 0.25,
 ) -> tuple[float, float, str, dict[str, float], list[float] | None, list[bool]]:
     ctx = normalize_match_context(match_context)
@@ -338,7 +342,7 @@ def estimate_options_with_ai(
     away_team: str = "",
     as_of_date: str | None = None,
     api_key: str | None = None,
-    model_name: str = "qwen/qwen3.8-27b",
+    model_name: str = DEFAULT_GROQ_MODEL,
     temperature: float = 0.25,
     feed_urls: list[str] | None = None,
 ) -> tuple[list[float | None], str, dict[str, object]]:
@@ -445,7 +449,7 @@ def estimate_options_with_ai(
     )
 
     if llm_probs is None:
-        final_probs = [0.0 if s else 0.0 for s in surreal_flags]
+        final_probs = [0.0 for _ in surreal_flags]
         if not summary.startswith("Az AI-becslés"):
             summary = "Az AI nem adott érvényes százalékos becslést az opciókra."
     else:
