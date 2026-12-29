@@ -547,12 +547,12 @@ def _sport_keresesi_kifejezesek(query: str, sport: str = "", as_of_date: str = "
         for t in team_chunks[:2]:
             t_vars = _normalize_team_variants(t)
             primary = t_vars[0] if t_vars else t
-            variants.append(f"{primary} {sport_kw} results form last 10 matches {season_tag}".strip())
+            variants.append(f"{primary} {sport_kw} results form last 5 matches {season_tag}".strip())
             variants.append(f"{primary} injury news squad standings {date_tag}".strip())
     else:
         terms = _extract_query_terms(query)
         subject = " ".join(terms[:4]).strip() or query.strip()
-        variants.append(f"{subject} {sport_kw} results form last 10 matches {season_tag}".strip())
+        variants.append(f"{subject} {sport_kw} results form last 5 matches {season_tag}".strip())
 
     seen: list[str] = []
     for v in variants:
@@ -729,7 +729,7 @@ def _nyilt_sport_adattar_kereses(
     query: str,
     sport: str,
     eff_iso: str,
-    max_sources: int = 6,
+    max_sources: int = 5,
     as_of_date: str = "",
 ) -> list[dict]:
     candidates = list(_get_archive_urls(sport=sport))
@@ -760,12 +760,13 @@ def _sport_web_kereses(
     sport: str,
     eff_date: str,
     eff_iso: str,
-    max_sources: int = 10,
+    max_sources: int = 5,
 ) -> list[dict]:
-    cache_key = f"web_search:{query}:{sport}:{eff_date}:{max_sources}"
+    bounded_max = max(1, min(5, int(max_sources)))
+    cache_key = f"web_search:{query}:{sport}:{eff_date}:{bounded_max}"
     hit, cached = _cache_get(cache_key)
     if hit and isinstance(cached, list):
-        return [dict(item) for item in cached]
+        return [dict(item) for item in cached[:bounded_max]]
 
     search_queries = _sport_keresesi_kifejezesek(query, sport=sport, as_of_date=eff_date)
     raw_results: list[dict] = []
@@ -798,7 +799,7 @@ def _sport_web_kereses(
                         "query_idx": q_idx,
                     })
 
-        if len(raw_results) < 6:
+        if len(raw_results) < 5:
             for rank, b_item in enumerate(_bing_ingyenes_kereses(sq, max_results=5)):
                 url = b_item["url"]
                 if url and url not in seen_urls:
@@ -816,7 +817,7 @@ def _sport_web_kereses(
         with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
             future_to_item = {
                 executor.submit(_letolt_es_tisztit_html, item["url"]): item
-                for item in raw_results[:8]
+                for item in raw_results[:5]
             }
             for future in concurrent.futures.as_completed(future_to_item):
                 item = future_to_item[future]
@@ -849,11 +850,11 @@ def _sport_web_kereses(
             "timestamp": item["timestamp"],
             "text": item["text"],
         }
-        for item in fetched_data[:max_sources]
+        for item in fetched_data[:bounded_max]
         if str(item.get("text", "")).strip()
     ]
 
-    filtered = _filter_records_by_date_and_query(results, query, max_sources, as_of_date=eff_date)[:max_sources]
+    filtered = _filter_records_by_date_and_query(results, query, bounded_max, as_of_date=eff_date)[:bounded_max]
     _cache_set(cache_key, filtered, ttl_seconds=CACHE_TTL_SECONDS)
     return [dict(item) for item in filtered]
 
@@ -863,11 +864,12 @@ def search_structured_web(
     sport: str = "",
     as_of_date: str = "",
     as_of_iso: str = "",
-    max_results: int = 10,
+    max_results: int = 5,
     api_url: str | None = None,
     api_key: str | None = None,
     feed_urls: list[str] | None = None,
 ) -> list[dict]:
+    bounded_max = max(1, min(5, int(max_results)))
     base_url, resolved_key = get_sports_api_config(api_url=api_url, api_key=api_key)
     extra_urls = get_live_feed_urls(feed_urls=feed_urls)
 
@@ -877,11 +879,11 @@ def search_structured_web(
     target_urls: list[tuple[str, str]] = []
     if base_url:
         params = {
-            "q": f"{query} {sport} last 10 matches form results before {eff_date}".strip(),
+            "q": f"{query} {sport} last 5 matches form results before {eff_date}".strip(),
             "sport": sport,
             "date": eff_date,
             "as_of": eff_iso,
-            "limit": max_results,
+            "limit": bounded_max,
         }
         separator = "&" if "?" in base_url else "?"
         target_urls.append((f"{base_url}{separator}{urlencode(params)}", "sports_api"))
@@ -900,24 +902,24 @@ def search_structured_web(
                 raw_text=raw_text,
                 source_label=src_name,
                 eff_iso=eff_iso,
-                max_results=max_results,
+                max_results=bounded_max,
                 query=query,
                 as_of_date=eff_date,
             )
             records.extend(parsed)
         except Exception:
             continue
-        if len(records) >= max_results:
+        if len(records) >= bounded_max:
             break
 
-    if len(records) < max_results and query.strip():
+    if len(records) < bounded_max and query.strip():
         web_fallback = _sport_web_kereses(
             query=query,
             sport=sport,
             eff_date=eff_date,
             eff_iso=eff_iso,
-            max_sources=max_results - len(records),
+            max_sources=bounded_max - len(records),
         )
         records.extend(web_fallback)
 
-    return _filter_records_by_date_and_query(records, query, max_results, as_of_date=eff_date)[:max_results]
+    return _filter_records_by_date_and_query(records, query, bounded_max, as_of_date=eff_date)[:bounded_max]
